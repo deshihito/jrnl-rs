@@ -23,6 +23,7 @@ keyring = { version = "3", features = ["async-secret-service", "crypto-rust"] }
 plist = "1.10.5"
 chrono-tz = "0.10.4"
 iana-time-zone = "0.1.65"
+terminal_size = "0.4"
 
 [[bin]]
 name = "jrnl"

@@ -30,6 +30,12 @@ pub const DEFAULT_CONFIG_NAME: &str = "jrnl.yaml";
 pub const LEGACY_CONFIG_NAME: &str = ".jrnl_config";
 pub const DEFAULT_JOURNAL_NAME: &str = "journal.txt";
 
+/// The jrnl release this port tracks. A config read from disk whose
+/// `version` differs from this (or which is missing any top-level key
+/// of jrnl's default config) is upgraded in place on load, like jrnl's
+/// `upgrade_config`.
+pub const JRNL_VERSION: &str = "4.6";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Colors {
     pub body: String,
@@ -89,6 +95,10 @@ pub struct Config {
     pub version: Option<String>,
     /// The file this config was loaded from, if any.
     pub source_path: Option<PathBuf>,
+    /// Set when loading rewrote the config file (jrnl's automatic
+    /// upgrade): the path the upgraded config was written to. The
+    /// caller announces it with jrnl's "Configuration updated" panel.
+    pub upgraded_config_path: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -122,6 +132,7 @@ impl Default for Config {
             display_format: None,
             version: None,
             source_path: None,
+            upgraded_config_path: None,
         }
     }
 }
@@ -133,20 +144,49 @@ impl Config {
 
     /// Load the config using jrnl's discovery order. `alt_path` is the
     /// value of `--config-file`; when given it must exist.
+    ///
+    /// Like jrnl, a config file that is missing default keys (or whose
+    /// `version` is not the current one) is upgraded: the missing keys
+    /// are filled from the defaults and the file is rewritten (see
+    /// [`upgrade_config_text`]). The rewrite goes to `alt_path` itself
+    /// for `--config-file`, otherwise always to jrnl's XDG config
+    /// path — even when the config was read from the legacy
+    /// `~/.jrnl_config`, which is left untouched.
     pub fn load(alt_path: Option<&std::path::Path>) -> Result<Config> {
+        // jrnl resolves its config and journal paths through
+        // pyxdg's save_config_path / save_data_path, which create
+        // the XDG config and data directories as a side effect; by
+        // the time a journal is opened, its default directory
+        // therefore already exists (and jrnl does not announce it).
+        for path in [default_config_path(), default_journal_path()] {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        Self::load_impl(alt_path, true)
+    }
+
+    /// [`Config::load`] without the automatic upgrade rewrite. jrnl
+    /// runs `--diagnostic` before the config is loaded, so it never
+    /// triggers an upgrade.
+    pub fn load_no_upgrade(alt_path: Option<&std::path::Path>) -> Result<Config> {
+        Self::load_impl(alt_path, false)
+    }
+
+    fn load_impl(alt_path: Option<&std::path::Path>, upgrade: bool) -> Result<Config> {
         if let Some(path) = alt_path {
             if !path.exists() {
                 bail!("config file not found: {}", path.display());
             }
-            return Config::load_file(path);
+            return Config::load_file_inner(path, upgrade.then(|| path.to_path_buf()));
         }
         let xdg = default_config_path();
         if xdg.exists() {
-            return Config::load_file(&xdg);
+            return Config::load_file_inner(&xdg, upgrade.then(default_config_path));
         }
         let legacy = home_dir().join(LEGACY_CONFIG_NAME);
         if legacy.exists() {
-            return Config::load_file(&legacy);
+            return Config::load_file_inner(&legacy, upgrade.then(default_config_path));
         }
         Ok(Config::default())
     }
@@ -154,8 +194,36 @@ impl Config {
     /// Load and parse one config file. jrnl's YAML loader also accepts
     /// JSON (JSON is valid YAML), which covers legacy JSON configs.
     pub fn load_file(path: &std::path::Path) -> Result<Config> {
+        Config::load_file_inner(path, None)
+    }
+
+    fn load_file_inner(
+        path: &std::path::Path,
+        upgrade_target: Option<PathBuf>,
+    ) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
+        if let Some(target) = upgrade_target {
+            if let Some(new_text) = upgrade_config_text(&text) {
+                if let Some(parent) = target.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).with_context(|| {
+                            format!("failed to create directory {}", parent.display())
+                        })?;
+                    }
+                }
+                std::fs::write(&target, &new_text).with_context(|| {
+                    format!("failed to write config file {}", target.display())
+                })?;
+                let mut config = Config::from_yaml_str(&new_text)
+                    .with_context(|| format!("failed to parse config file {}", path.display()))?;
+                // After an upgrade jrnl's config lives at the write
+                // target (relevant when upgrading a legacy config).
+                config.source_path = Some(target.clone());
+                config.upgraded_config_path = Some(target);
+                return Ok(config);
+            }
+        }
         let mut config = Config::from_yaml_str(&text)
             .with_context(|| format!("failed to parse config file {}", path.display()))?;
         config.source_path = Some(path.to_path_buf());
@@ -273,6 +341,229 @@ impl Config {
     }
 }
 
+// ---------- automatic config upgrade (jrnl's upgrade_config) ----------
+
+/// jrnl's `get_default_config()` as a YAML mapping: the key set an
+/// on-disk config is upgraded against.
+fn default_config_mapping() -> serde_yaml::Mapping {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_default();
+    let mut journals = serde_yaml::Mapping::new();
+    let mut default_journal = serde_yaml::Mapping::new();
+    default_journal.insert(
+        Value::String("journal".to_string()),
+        Value::String(default_journal_path().to_string_lossy().into_owned()),
+    );
+    journals.insert(
+        Value::String(DEFAULT_JOURNAL_KEY.to_string()),
+        Value::Mapping(default_journal),
+    );
+    let mut colors = serde_yaml::Mapping::new();
+    for key in ["body", "date", "tags", "title"] {
+        colors.insert(
+            Value::String(key.to_string()),
+            Value::String("none".to_string()),
+        );
+    }
+    let mut m = serde_yaml::Mapping::new();
+    let mut put = |k: &str, v: Value| {
+        m.insert(Value::String(k.to_string()), v);
+    };
+    put("version", Value::String(JRNL_VERSION.to_string()));
+    put("journals", Value::Mapping(journals));
+    put("editor", Value::String(editor));
+    put("encrypt", Value::Bool(false));
+    put("template", Value::Bool(false));
+    put("default_hour", Value::Number(9.into()));
+    put("default_minute", Value::Number(0.into()));
+    put("timeformat", Value::String("%F %r".to_string()));
+    put("tagsymbols", Value::String("#@".to_string()));
+    put("highlight", Value::Bool(true));
+    put("linewrap", Value::Number(79.into()));
+    put("indent_character", Value::String("|".to_string()));
+    put("colors", Value::Mapping(colors));
+    m
+}
+
+/// Decides whether the config in `text` needs jrnl's automatic
+/// upgrade, and if so returns the full rewritten file contents.
+///
+/// The upgrade fires when any top-level key of the default config is
+/// missing, or when `version` is present but not the current version
+/// (jrnl's `upgrade_config`). Missing keys are filled from the
+/// defaults (top level only — jrnl does not deep-merge), an outdated
+/// `version` is reset, and the result is serialized the way jrnl's
+/// `save_config` writes it (ruamel.yaml safe dump: keys sorted, block
+/// style, two-space indent). Returns `None` when no upgrade is due —
+/// including for legacy JSON configs, whose interactive migration
+/// jrnl-rs does not perform.
+pub fn upgrade_config_text(text: &str) -> Option<String> {
+    if text.trim_start().starts_with('{') {
+        return None; // legacy JSON config: jrnl migrates it interactively
+    }
+    let value: Value = serde_yaml::from_str(text).ok()?;
+    let Value::Mapping(root) = &value else {
+        return None;
+    };
+    let defaults = default_config_mapping();
+    let mut upgraded = root.clone();
+    let mut changed = false;
+    for (key, default_value) in &defaults {
+        if !upgraded.contains_key(key) {
+            upgraded.insert(key.clone(), default_value.clone());
+            changed = true;
+        }
+    }
+    let version_key = Value::String("version".to_string());
+    let version_ok = matches!(upgraded.get(&version_key), Some(Value::String(s)) if s == JRNL_VERSION);
+    if !version_ok {
+        upgraded.insert(version_key, Value::String(JRNL_VERSION.to_string()));
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    Some(dump_config_yaml(&Value::Mapping(upgraded)))
+}
+
+// ---------- ruamel-style YAML dump (jrnl's save_config output) ----------
+
+/// Serializes a config value the way jrnl's `save_config` does
+/// (ruamel.yaml safe dump): mapping keys sorted alphabetically at
+/// every level, block style, two-space indent, one trailing newline.
+/// Strings are emitted plain unless YAML would read them back as
+/// another type or they start with an indicator character, in which
+/// case they are single-quoted — matching the observed output for the
+/// values a jrnl config can hold. (ruamel additionally folds plain
+/// scalars longer than its 80-column width; config values that long
+/// are not folded here.)
+pub fn dump_config_yaml(value: &Value) -> String {
+    let mut out = String::new();
+    dump_value(value, 0, &mut out);
+    out
+}
+
+fn dump_value(value: &Value, indent: usize, out: &mut String) {
+    match value {
+        Value::Mapping(map) => {
+            if map.is_empty() {
+                out.push_str("{}\n");
+                return;
+            }
+            let mut entries: Vec<(&Value, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| scalar_sort_key(a.0).cmp(&scalar_sort_key(b.0)));
+            for (key, val) in entries {
+                out.push_str(&"  ".repeat(indent));
+                out.push_str(&dump_scalar(key));
+                match val {
+                    Value::Mapping(m) if !m.is_empty() => {
+                        out.push_str(":\n");
+                        dump_value(val, indent + 1, out);
+                    }
+                    Value::Sequence(seq) if !seq.is_empty() => {
+                        out.push_str(":\n");
+                        dump_value(val, indent + 1, out);
+                    }
+                    _ => {
+                        out.push_str(": ");
+                        out.push_str(&dump_scalar(val));
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        Value::Sequence(seq) => {
+            for item in seq {
+                out.push_str(&"  ".repeat(indent));
+                match item {
+                    Value::Mapping(m) if !m.is_empty() => {
+                        out.push_str("-\n");
+                        dump_value(item, indent + 1, out);
+                    }
+                    _ => {
+                        out.push_str("- ");
+                        out.push_str(&dump_scalar(item));
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        _ => {
+            out.push_str(&dump_scalar(value));
+            out.push('\n');
+        }
+    }
+}
+
+fn scalar_sort_key(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn dump_scalar(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => dump_string(s),
+        Value::Mapping(_) => "{}".to_string(),
+        Value::Sequence(_) => "[]".to_string(),
+        Value::Tagged(t) => dump_scalar(&t.value),
+    }
+}
+
+fn dump_string(s: &str) -> String {
+    if needs_single_quotes(s) {
+        format!("'{}'", s.replace('\'', "''"))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Whether ruamel/PyYAML would have to quote this string to keep it a
+/// string (or readable at all) in plain style.
+fn needs_single_quotes(s: &str) -> bool {
+    if s.is_empty() || s != s.trim() {
+        return true;
+    }
+    // Would resolve as a non-string scalar.
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off" | ".inf" | "-.inf"
+            | ".nan"
+    ) {
+        return true;
+    }
+    if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() {
+        return true;
+    }
+    // Indicator characters that may not start a plain scalar.
+    if let Some(first) = s.chars().next() {
+        if "%#|!&*?<>@`\"',[]{}".contains(first) {
+            return true;
+        }
+        if first == '-' && (s.len() == 1 || s[1..].starts_with(' ')) {
+            return true;
+        }
+        if first == ':' || first == '?' {
+            return true;
+        }
+    }
+    // ": " and " #" would end the plain scalar mid-string; a trailing
+    // ':' is not allowed either. Control characters never are.
+    s.contains(": ")
+        || s.ends_with(':')
+        || s.contains(" #")
+        || s.chars().any(|c| c.is_control())
+}
+
 fn parse_journals(value: &Value, config: &Config) -> Result<Vec<JournalConfig>> {
     let map = match value {
         Value::Mapping(m) => m,
@@ -365,8 +656,9 @@ pub enum EncryptPersistMode {
 /// file (`source_path`, or jrnl's default config path when the config
 /// came from built-in defaults), like jrnl's `save_config`.
 ///
-/// Note: unlike jrnl (ruamel.yaml round-trip), this rewrites the file
-/// through serde_yaml, so comments and key order are not preserved.
+/// The file is rewritten with [`dump_config_yaml`] (the ruamel-style
+/// dump jrnl's `save_config` produces, which also stamps the current
+/// `version`), so comments are not preserved.
 pub fn persist_encrypt(
     source_path: Option<&std::path::Path>,
     journal_name: &str,
@@ -432,6 +724,11 @@ pub fn persist_encrypt(
     if set_top_level {
         root.insert(encrypt_key, encrypt_val);
     }
+    // jrnl's save_config always stamps the current version.
+    root.insert(
+        Value::String("version".to_string()),
+        Value::String(JRNL_VERSION.to_string()),
+    );
 
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
@@ -439,7 +736,7 @@ pub fn persist_encrypt(
                 .with_context(|| format!("failed to create directory {}", parent.display()))?;
         }
     }
-    let text = serde_yaml::to_string(&Value::Mapping(root)).context("failed to serialize config")?;
+    let text = dump_config_yaml(&Value::Mapping(root));
     std::fs::write(&target, text)
         .with_context(|| format!("failed to write config file {}", target.display()))?;
     Ok(())
@@ -606,5 +903,89 @@ journals:
     fn empty_config_uses_defaults() {
         let c = Config::from_yaml_str("").unwrap();
         assert_eq!(c.journals.len(), 1);
+    }
+
+    #[test]
+    fn upgrade_fires_on_missing_keys_and_matches_ruamel_dump() {
+        // A config with only journals + editor, as produced by an old
+        // jrnl: every other default key is filled and the file is
+        // rewritten in ruamel's sorted, single-quote-where-needed
+        // style (captured from jrnl v4.6).
+        let text = "journals:\n  default: /tmp/x/journal.txt\neditor: vim\n";
+        let upgraded = upgrade_config_text(text).expect("upgrade should fire");
+        let journal_path = default_journal_path().to_string_lossy().into_owned();
+        let _ = &journal_path; // (default journal path unused: journals key present)
+        let expected = "\
+colors:
+  body: none
+  date: none
+  tags: none
+  title: none
+default_hour: 9
+default_minute: 0
+editor: vim
+encrypt: false
+highlight: true
+indent_character: '|'
+journals:
+  default: /tmp/x/journal.txt
+linewrap: 79
+tagsymbols: '#@'
+template: false
+timeformat: '%F %r'
+version: '4.6'
+";
+        assert_eq!(upgraded, expected);
+    }
+
+    #[test]
+    fn upgrade_fires_on_old_version_only() {
+        let mut full = String::new();
+        for (k, v) in [
+            ("version", "'4.0'"),
+            ("editor", "vim"),
+            ("encrypt", "false"),
+            ("template", "false"),
+            ("default_hour", "9"),
+            ("default_minute", "0"),
+            ("timeformat", "'%F %r'"),
+            ("tagsymbols", "'#@'"),
+            ("highlight", "true"),
+            ("linewrap", "79"),
+            ("indent_character", "'|'"),
+        ] {
+            full.push_str(&format!("{k}: {v}\n"));
+        }
+        full.push_str("journals:\n  default: /tmp/x/journal.txt\n");
+        full.push_str("colors:\n  body: none\n  date: none\n  tags: none\n  title: none\n");
+        let upgraded = upgrade_config_text(&full).expect("version bump should fire");
+        assert!(upgraded.contains("version: '4.6'\n"));
+    }
+
+    #[test]
+    fn upgrade_skips_complete_current_and_json_configs() {
+        let complete = "\
+version: '4.6'
+journals:
+  default: /tmp/x/journal.txt
+editor: vim
+encrypt: false
+template: false
+default_hour: 9
+default_minute: 0
+timeformat: '%F %r'
+tagsymbols: '#@'
+highlight: true
+linewrap: 79
+indent_character: '|'
+colors:
+  body: none
+  date: none
+  tags: none
+  title: none
+";
+        assert_eq!(upgrade_config_text(complete), None);
+        assert_eq!(upgrade_config_text("{\"version\": \"3.0\"}"), None);
+        assert_eq!(upgrade_config_text(""), None);
     }
 }

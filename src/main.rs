@@ -42,6 +42,7 @@ use jrnl_rs::timeparse::parse_date;
 
 // The library crate does not (yet) re-export the config module, so the
 // binary includes it directly.
+mod argparse_text;
 mod config;
 use crate::config::{Config, EncryptPersistMode, JournalConfig};
 
@@ -141,8 +142,10 @@ struct Cli {
     #[arg(long = "argparse-not-value-error", hide = true, value_name = "VALUE")]
     argparse_not_value_error: Option<String>,
 
-    #[arg(short = 'n', value_name = "NUMBER", help = "Show a maximum of NUMBER entries")]
-    limit: Option<usize>,
+    /// jrnl's `-n` is argparse `nargs="?"`: the flag may appear with
+    /// no value at all, which jrnl treats exactly like its absence.
+    #[arg(short = 'n', value_name = "NUMBER", num_args = 0..=1, help = "Show a maximum of NUMBER entries")]
+    limit: Option<Option<usize>>,
 
     // ----- actions on search results -----
     #[arg(long, help = "Opens the selected entries in your configured editor")]
@@ -204,8 +207,501 @@ usage: jrnl [--debug] [--help] [--version] [--list] [--encrypt] [--decrypt]
             [--config-file CONFIG_FILE_PATH]
             [...]";
 
+/// What jrnl's argparse would do with the raw command line, as
+/// determined by [`argparse_scan`].
+enum ArgParseVerdict {
+    /// No parser-level outcome: continue with this (abbreviation-
+    /// expanded) argv.
+    Ok(Vec<String>),
+    /// A help flag was reached: print jrnl's help and exit 0, like
+    /// argparse's help action (it fires even when unknown arguments
+    /// precede it, as long as no hard error did).
+    Help,
+    /// A version flag was given and parsing otherwise succeeded:
+    /// jrnl checks it after the parse (its preconfig command) and
+    /// prints its version text, exit 0.
+    Version,
+    /// A parser error: print the usage block and this message after
+    /// `jrnl: error: `, and exit 2, like argparse.
+    Error(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptKind {
+    Flag,
+    /// Exactly one value (`--format`, `-on`, ...).
+    One,
+    /// Exactly two values (`--config-override`).
+    Two,
+    /// Zero or one value; only `-n` (the value is validated as int).
+    OptOne,
+    /// Zero or one value; only `-not` (pair forms handled downstream).
+    NotOpt,
+    /// Zero or one value; only `--change-time`.
+    ChangeTime,
+}
+
+#[derive(Clone, Copy)]
+struct OptSpec {
+    /// The option string as registered in jrnl's args.py; used in
+    /// error messages.
+    display: &'static str,
+    /// The token handed on to [`preprocess_args`]/clap.
+    out: &'static str,
+    kind: OptKind,
+    /// The value must be one of jrnl's EXPORT_FORMATS (`--format`,
+    /// `--export`).
+    format_choice: bool,
+    is_help: bool,
+}
+
+const fn spec(display: &'static str, out: &'static str, kind: OptKind) -> OptSpec {
+    OptSpec {
+        display,
+        out,
+        kind,
+        format_choice: false,
+        is_help: false,
+    }
+}
+
+/// jrnl's long options, in args.py registration order (the order
+/// matters for "ambiguous option" messages).
+const LONG_OPTS: &[OptSpec] = &[
+    spec("--debug", "--debug", OptKind::Flag),
+    OptSpec {
+        display: "--help",
+        out: "--help",
+        kind: OptKind::Flag,
+        format_choice: false,
+        is_help: true,
+    },
+    spec("--version", "--version", OptKind::Flag),
+    spec("--diagnostic", "--diagnostic", OptKind::Flag),
+    spec("--list", "--list", OptKind::Flag),
+    spec("--ls", "--ls", OptKind::Flag),
+    spec("--encrypt", "--encrypt", OptKind::Flag),
+    spec("--decrypt", "--decrypt", OptKind::Flag),
+    spec("--import", "--import", OptKind::Flag),
+    spec("--file", "--file", OptKind::One),
+    spec("--template", "--template", OptKind::One),
+    spec("--edit", "--edit", OptKind::Flag),
+    spec("--delete", "--delete", OptKind::Flag),
+    spec("--change-time", "--change-time", OptKind::ChangeTime),
+    OptSpec {
+        display: "--format",
+        out: "--format",
+        kind: OptKind::One,
+        format_choice: true,
+        is_help: false,
+    },
+    OptSpec {
+        display: "--export",
+        out: "--export",
+        kind: OptKind::One,
+        format_choice: true,
+        is_help: false,
+    },
+    spec("--tags", "--tags", OptKind::Flag),
+    spec("--short", "--short", OptKind::Flag),
+    spec("--config-override", "--config-override", OptKind::Two),
+    spec("--co", "--config-override", OptKind::Two),
+    spec("--config-file", "--config-file", OptKind::One),
+    spec("--cf", "--config-file", OptKind::One),
+];
+
+/// jrnl's single-dash options, in args.py registration order.
+const SHORT_OPTS: &[OptSpec] = &[
+    OptSpec {
+        display: "-h",
+        out: "-h",
+        kind: OptKind::Flag,
+        format_choice: false,
+        is_help: true,
+    },
+    spec("-v", "-v", OptKind::Flag),
+    spec("-ls", "-ls", OptKind::Flag),
+    spec("-i", "-i", OptKind::One),
+    spec("-o", "-o", OptKind::One),
+    spec("-s", "-s", OptKind::Flag),
+    spec("-on", "-on", OptKind::One),
+    spec("-today-in-history", "-today-in-history", OptKind::Flag),
+    spec("-month", "-month", OptKind::One),
+    spec("-day", "-day", OptKind::One),
+    spec("-year", "-year", OptKind::One),
+    spec("-from", "-from", OptKind::One),
+    spec("-to", "-to", OptKind::One),
+    spec("-until", "-until", OptKind::One),
+    spec("-contains", "-contains", OptKind::One),
+    spec("-and", "-and", OptKind::Flag),
+    spec("-starred", "-starred", OptKind::Flag),
+    spec("-tagged", "-tagged", OptKind::Flag),
+    spec("-n", "-n", OptKind::OptOne),
+    spec("-not", "-not", OptKind::NotOpt),
+];
+
+enum Resolve {
+    Found(OptSpec),
+    Ambiguous(Vec<&'static str>),
+    Unknown,
+}
+
+/// argparse option resolution: an exact match wins; otherwise a
+/// unique prefix match (abbreviations like `--conf`, `-cont`);
+/// several prefix matches are ambiguous.
+fn resolve_opt(typed: &str, table: &[OptSpec]) -> Resolve {
+    if let Some(s) = table.iter().find(|s| s.display == typed) {
+        return Resolve::Found(*s);
+    }
+    let matches: Vec<&OptSpec> = table
+        .iter()
+        .filter(|s| s.display.starts_with(typed))
+        .collect();
+    match matches.len() {
+        0 => Resolve::Unknown,
+        1 => Resolve::Found(*matches[0]),
+        _ => Resolve::Ambiguous(matches.iter().map(|s| s.display).collect()),
+    }
+}
+
+/// Whether argparse would take this token as an option's value
+/// (anything not option-like; a leading-dash token only when it
+/// looks like a negative number, since jrnl registers no
+/// negative-number-like options).
+fn is_value_like(tok: &str) -> bool {
+    tok == "-" || !tok.starts_with('-') || is_negative_number(tok)
+}
+
+fn is_negative_number(tok: &str) -> bool {
+    let Some(rest) = tok.strip_prefix('-') else {
+        return false;
+    };
+    if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
+        return true;
+    }
+    // argparse's pattern also accepts -3.5 and -.5
+    let unsigned = rest.strip_prefix('.').unwrap_or(rest);
+    !unsigned.is_empty()
+        && unsigned.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && unsigned.matches('.').count() <= 1
+        && unsigned.chars().any(|c| c.is_ascii_digit())
+}
+
+fn check_format_choice(spec: &OptSpec, value: &str) -> Result<(), String> {
+    if spec.format_choice && !jrnl_rs::export::EXPORT_FORMATS.contains(&value) {
+        return Err(format!(
+            "argument {}: invalid choice: '{value}' (choose from 'boxed', 'calendar', \
+             'dates', 'fancy', 'heatmap', 'json', 'markdown', 'md', 'pretty', 'short', \
+             'tags', 'text', 'txt', 'xml', 'yaml')",
+            spec.display
+        ));
+    }
+    Ok(())
+}
+
+fn check_int_value(spec: &OptSpec, value: &str) -> Result<(), String> {
+    if value.parse::<i64>().is_err() {
+        return Err(format!(
+            "argument {}: invalid int value: '{value}'",
+            spec.display
+        ));
+    }
+    Ok(())
+}
+
+/// jrnl applies a negative `-n` value as its absolute value
+/// (`jrnl -n -2` shows the last 2 entries, like `-n 2`); normalize
+/// it here so the value can flow on as a plain unsigned limit.
+fn normalize_limit_value(value: &str) -> String {
+    match value.parse::<i64>() {
+        Ok(n) if n < 0 => n.unsigned_abs().to_string(),
+        _ => value.to_string(),
+    }
+}
+
+/// Walks the raw argv the way jrnl's argparse does, so the frequent
+/// parser outcomes match the original's wording and exit codes
+/// (usage errors exit 2) instead of clap's: unknown arguments are
+/// collected and reported together at the end, a missing option
+/// value / invalid int / invalid `--format` choice / ambiguous
+/// abbreviation errors out at the point it occurs, and a help flag
+/// reached along the way prints jrnl's help. Unambiguous
+/// abbreviations (`--conf`, `-cont`, `--ver`, ...) are expanded to
+/// the canonical option for the clap pass.
+///
+/// Deliberately not modelled (clap handles them as before): short
+/// clusters other than `-n`/`-o`/`-i` attached values (`-sh`), the
+/// `-n=3` spelling's exact provenance, and values attached to
+/// single-dash long options (`-on2020-01-01`, which argparse reads
+/// as `-o` with a value — as does this scan).
+fn argparse_scan(argv: &[String]) -> ArgParseVerdict {
+    let mut out: Vec<String> = Vec::with_capacity(argv.len());
+    if argv.is_empty() {
+        return ArgParseVerdict::Ok(out);
+    }
+    out.push(argv[0].clone());
+    let mut unknowns: Vec<String> = Vec::new();
+    let mut version_seen = false;
+    let mut bare_not_seen = false;
+    let mut after_ddash = false;
+    let mut i = 1;
+    while i < argv.len() {
+        let tok = argv[i].clone();
+        if after_ddash {
+            out.push(tok);
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_ddash = true;
+            out.push(tok);
+            i += 1;
+            continue;
+        }
+        // jrnl's own `-123` shortcut for `-n 123` (a negative-number-
+        // looking token is jrnl's limit shortcut in option position).
+        if tok.len() > 1
+            && tok.starts_with('-')
+            && tok[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            out.push(tok);
+            i += 1;
+            continue;
+        }
+        // A negative float (`-3.5`) is not an option to argparse; it
+        // is entry text.
+        if is_value_like(&tok) {
+            out.push(tok);
+            i += 1;
+            continue;
+        }
+        let is_long = tok.starts_with("--");
+        if is_long || (tok.starts_with('-') && tok.len() > 1) {
+            let body = if is_long { &tok[2..] } else { &tok[1..] };
+            let (name_part, attached) = match body.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (body, None),
+            };
+            let typed = if is_long {
+                format!("--{name_part}")
+            } else {
+                format!("-{name_part}")
+            };
+            let table = if is_long { LONG_OPTS } else { SHORT_OPTS };
+            match resolve_opt(&typed, table) {
+                Resolve::Ambiguous(candidates) => {
+                    return ArgParseVerdict::Error(format!(
+                        "ambiguous option: {typed} could match {}",
+                        candidates.join(", ")
+                    ));
+                }
+                Resolve::Unknown => {
+                    // Attached values on the short options that take
+                    // one: `-n3`, `-oFILE`, `-iFILE` (argparse splits
+                    // the first short option off the token).
+                    if !is_long && attached.is_none() {
+                        if let Some(rest) = tok.strip_prefix("-n") {
+                            if !rest.is_empty() {
+                                let value = rest.strip_prefix('=').unwrap_or(rest);
+                                if value.parse::<i64>().is_err() {
+                                    return ArgParseVerdict::Error(format!(
+                                        "argument -n: invalid int value: '{value}'"
+                                    ));
+                                }
+                                if value.starts_with('-') {
+                                    out.push("-n".to_string());
+                                    out.push(normalize_limit_value(value));
+                                } else {
+                                    out.push(tok.clone());
+                                }
+                                i += 1;
+                                continue;
+                            }
+                        }
+                        if (tok.starts_with("-o") || tok.starts_with("-i")) && tok.len() > 2 {
+                            out.push(tok.clone());
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    unknowns.push(tok.clone());
+                    out.push(tok);
+                    i += 1;
+                    continue;
+                }
+                Resolve::Found(found) => {
+                    if found.is_help && attached.is_none() {
+                        return ArgParseVerdict::Help;
+                    }
+                    if found.display == "--version" || found.display == "-v" {
+                        version_seen = true;
+                    }
+                    match found.kind {
+                        OptKind::Flag => {
+                            if let Some(v) = &attached {
+                                return ArgParseVerdict::Error(format!(
+                                    "argument {}: ignored explicit argument '{v}'",
+                                    found.display
+                                ));
+                            }
+                            out.push(found.out.to_string());
+                        }
+                        OptKind::One => {
+                            if let Some(v) = &attached {
+                                if let Err(e) = check_format_choice(&found, v) {
+                                    return ArgParseVerdict::Error(e);
+                                }
+                                if is_long {
+                                    out.push(format!("{}={}", found.out, v));
+                                } else {
+                                    out.push(found.out.to_string());
+                                    out.push(v.clone());
+                                }
+                            } else {
+                                out.push(found.out.to_string());
+                                match argv.get(i + 1).filter(|t| is_value_like(t)) {
+                                    Some(v) => {
+                                        if let Err(e) = check_format_choice(&found, v) {
+                                            return ArgParseVerdict::Error(e);
+                                        }
+                                        out.push(v.clone());
+                                        i += 1;
+                                    }
+                                    None => {
+                                        return ArgParseVerdict::Error(format!(
+                                            "argument {}: expected one argument",
+                                            found.display
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        OptKind::Two => {
+                            let mut have = 0;
+                            if let Some(v) = &attached {
+                                out.push(format!("{}={}", found.out, v));
+                                have = 1;
+                            } else {
+                                out.push(found.out.to_string());
+                            }
+                            while have < 2 {
+                                match argv.get(i + 1).filter(|t| is_value_like(t)) {
+                                    Some(v) => {
+                                        out.push(v.clone());
+                                        i += 1;
+                                        have += 1;
+                                    }
+                                    None => {
+                                        return ArgParseVerdict::Error(format!(
+                                            "argument {}: expected 2 arguments",
+                                            found.display
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        OptKind::OptOne => {
+                            // -n: an attached or following value is
+                            // validated as int, like argparse type=int.
+                            if let Some(v) = &attached {
+                                if let Err(e) = check_int_value(&found, v) {
+                                    return ArgParseVerdict::Error(e);
+                                }
+                                out.push(found.out.to_string());
+                                out.push(normalize_limit_value(v));
+                            } else {
+                                out.push(found.out.to_string());
+                                if let Some(v) =
+                                    argv.get(i + 1).filter(|t| is_value_like(t))
+                                {
+                                    if let Err(e) = check_int_value(&found, v) {
+                                        return ArgParseVerdict::Error(e);
+                                    }
+                                    out.push(normalize_limit_value(v));
+                                    i += 1;
+                                }
+                            }
+                        }
+                        OptKind::NotOpt => {
+                            // -not: pass the token (and a following
+                            // value / -starred / -tagged partner)
+                            // through; preprocess_args applies jrnl's
+                            // parse_not_arg rules to them.
+                            out.push(found.out.to_string());
+                            if let Some(v) = &attached {
+                                out.push(v.clone());
+                            } else if let Some(next) = argv.get(i + 1) {
+                                if is_value_like(next)
+                                    || matches!(
+                                        next.as_str(),
+                                        "-starred" | "--starred" | "-tagged" | "--tagged"
+                                    )
+                                {
+                                    out.push(next.clone());
+                                    i += 1;
+                                } else {
+                                    bare_not_seen = true;
+                                }
+                            } else {
+                                bare_not_seen = true;
+                            }
+                        }
+                        OptKind::ChangeTime => {
+                            if let Some(v) = &attached {
+                                out.push(format!("{}={}", found.out, v));
+                            } else {
+                                out.push(found.out.to_string());
+                                if let Some(v) =
+                                    argv.get(i + 1).filter(|t| is_value_like(t))
+                                {
+                                    out.push(v.clone());
+                                    i += 1;
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        // Plain text (entry text / search terms).
+        out.push(tok);
+        i += 1;
+    }
+    if !unknowns.is_empty() {
+        return ArgParseVerdict::Error(format!(
+            "unrecognized arguments: {}",
+            unknowns.join(" ")
+        ));
+    }
+    // jrnl's parse_not_arg rejects a bare -not inside parse_args,
+    // before the post-parse version check, so it wins over --version
+    // (the sentinel in the expanded argv reports it downstream).
+    if version_seen && !bare_not_seen {
+        return ArgParseVerdict::Version;
+    }
+    ArgParseVerdict::Ok(out)
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
+    let argv = match argparse_scan(&argv) {
+        ArgParseVerdict::Help => {
+            print!("{}", argparse_text::ARGPARSE_HELP);
+            return;
+        }
+        ArgParseVerdict::Version => {
+            print!("{}", argparse_text::ARGPARSE_VERSION);
+            return;
+        }
+        ArgParseVerdict::Error(msg) => {
+            eprintln!("{ARGPARSE_USAGE}");
+            eprintln!("jrnl: error: {msg}");
+            std::process::exit(2);
+        }
+        ArgParseVerdict::Ok(expanded) => expanded,
+    };
     let cli = Cli::parse_from(preprocess_args(argv));
     if cli.not_missing {
         // jrnl's argparse reports this as a usage error (exit code 2).
@@ -251,8 +747,6 @@ fn preprocess_args(argv: Vec<String>) -> Vec<String> {
         ("-ls", "--list"),
         ("-i", "--file"),
         ("-o", "--file"),
-        ("-cf", "--config-file"),
-        ("-co", "--config-override"),
     ];
     let mut out = Vec::with_capacity(argv.len() + 2);
     let mut after_ddash = false;
@@ -332,21 +826,10 @@ fn preprocess_args(argv: Vec<String>) -> Vec<String> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let mut config = Config::load(cli.config_file.as_deref())?;
-    apply_config_overrides(&mut config, &cli.config_override);
-
-    if cli.debug {
-        eprintln!(
-            "[debug] config source: {}",
-            config
-                .source_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "(built-in defaults)".to_string())
-        );
-    }
-
+    // jrnl runs --diagnostic as a pre-config command: it never loads
+    // (and therefore never upgrades) the config.
     if cli.diagnostic {
+        let config = Config::load_no_upgrade(cli.config_file.as_deref())?;
         println!("jrnl-rs {}", env!("CARGO_PKG_VERSION"));
         println!(
             "config: {}",
@@ -360,6 +843,46 @@ fn run(cli: Cli) -> Result<()> {
             println!("journal {}: {}", j.name, j.path.display());
         }
         return Ok(());
+    }
+
+    // jrnl reports a missing --config-file with an ERROR panel
+    // (MsgText.AltConfigNotFound), not a bare error.
+    if let Some(path) = &cli.config_file {
+        if !path.exists() {
+            print_boxed_msg(
+                &format!(
+                    "Alternate configuration file not found at the given path:\n    {}",
+                    path.display()
+                ),
+                Some("Error"),
+            );
+            bail!("");
+        }
+    }
+
+    let mut config = Config::load(cli.config_file.as_deref())?;
+    // jrnl announces an automatic config upgrade with a panel
+    // (MsgText.ConfigUpdated) as the config is loaded.
+    if let Some(path) = &config.upgraded_config_path {
+        print_boxed_msg(
+            &format!(
+                "Configuration updated to newest version at {}",
+                path.display()
+            ),
+            None,
+        );
+    }
+    apply_config_overrides(&mut config, &cli.config_override);
+
+    if cli.debug {
+        eprintln!(
+            "[debug] config source: {}",
+            config
+                .source_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(built-in defaults)".to_string())
+        );
     }
 
     if cli.list {
@@ -570,6 +1093,32 @@ fn load_journal(path: &Path, journal_cfg: &JournalConfig, config: &Config) -> Re
         JournalKind::Single => {}
     }
     if !path.exists() {
+        // jrnl's Journal.open creates a missing (plain) journal
+        // file, announcing it — and its directory, when that had to
+        // be created too (MsgText.JournalCreated / DirectoryCreated).
+        if !journal_cfg.encrypt {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                    std::fs::create_dir_all(parent).with_context(|| {
+                        format!("failed to create directory {}", parent.display())
+                    })?;
+                    print_boxed_msg(
+                        &format!("Directory {} created", parent.display()),
+                        None,
+                    );
+                }
+            }
+            std::fs::write(path, "")
+                .with_context(|| format!("failed to create journal file {}", path.display()))?;
+            print_boxed_msg(
+                &format!(
+                    "Journal '{}' created at {}",
+                    journal_cfg.name,
+                    path.display()
+                ),
+                None,
+            );
+        }
         return Ok(LoadedJournal::empty(kind, journal_cfg.encrypt));
     }
     let data = std::fs::read(path)
@@ -985,6 +1534,13 @@ fn cmd_import(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Result
 
 // ---------- mode selection (jrnl/controller.py) ----------
 
+/// jrnl's effective `-n` value: jrnl checks the limit for
+/// truthiness, so a missing *or zero* limit behaves exactly like no
+/// limit at all (it does not even switch jrnl to search mode).
+fn limit_n(cli: &Cli) -> Option<usize> {
+    cli.limit.flatten().filter(|&n| n > 0)
+}
+
 fn has_search_args(cli: &Cli) -> bool {
     cli.on_date.is_some()
         || cli.today_in_history
@@ -999,7 +1555,7 @@ fn has_search_args(cli: &Cli) -> bool {
         || !cli.excluded.is_empty()
         || cli.exclude_starred
         || cli.exclude_tagged
-        || cli.limit.is_some()
+        || limit_n(cli).is_some()
         || cli.strict
 }
 
@@ -1358,7 +1914,18 @@ const MSG_NO_EDITS_JOURNAL_NOT_DELETED: &str = "No text received from editor. \
 /// carry an "Error" title on the top border.
 fn print_boxed_msg(text: &str, title: Option<&str>) {
     const CONSOLE_WIDTH: usize = 80;
-    let content_width = CONSOLE_WIDTH - 6; // borders (2) + padding (4)
+    // rich measures the panel from the *unwrapped* text: the text
+    // area is the longest raw line, capped at the console's usable
+    // width (80 - 2 borders - 4 padding = 74), and lines are wrapped
+    // at that width. (Wrapping first and shrinking to the longest
+    // wrapped segment would make long one-line messages — e.g. the
+    // config-upgrade notice — come out narrower than jrnl's.)
+    let content_width = text
+        .split('\n')
+        .map(|l| cell_len(&l.chars().collect::<Vec<_>>()) as usize)
+        .max()
+        .unwrap_or(0)
+        .min(CONSOLE_WIDTH - 6);
     let mut lines: Vec<String> = Vec::new();
     for raw_line in text.split('\n') {
         if raw_line.is_empty() {
@@ -1367,11 +1934,7 @@ fn print_boxed_msg(text: &str, title: Option<&str>) {
             lines.extend(wrap_line(raw_line, content_width));
         }
     }
-    let text_width = lines
-        .iter()
-        .map(|l| cell_len(&l.chars().collect::<Vec<_>>()) as usize)
-        .max()
-        .unwrap_or(0);
+    let text_width = content_width;
     let inner = text_width + 4;
     let top = match title {
         Some(t) => {
@@ -1643,7 +2206,7 @@ fn display_entries(
         .filter(|e| entry_matches(e, &filters, cli, config))
         .collect();
     entries.sort_by_key(|e| e.date);
-    if let Some(n) = cli.limit {
+    if let Some(n) = limit_n(cli) {
         if entries.len() > n {
             entries = entries.split_off(entries.len() - n);
         }
@@ -1703,6 +2266,8 @@ fn render_entry_list(
         timeformat: config.timeformat.clone(),
         tagsymbols: config.tagsymbols.clone(),
         linewrap: config.linewrap,
+        console_width: console_width(),
+        console_color: console_color(),
     };
     match &cli.file {
         None => {
@@ -1751,6 +2316,70 @@ fn render_entry_list(
         }
     }
     Ok(())
+}
+
+/// Whether the terminal is "dumb" in rich's sense (`TERM` is
+/// `dumb` or `unknown`); rich then pins the console to 80 columns
+/// and no colour.
+fn is_dumb_term() -> bool {
+    std::env::var("TERM")
+        .map(|t| {
+            let t = t.to_lowercase();
+            t == "dumb" || t == "unknown"
+        })
+        .unwrap_or(false)
+}
+
+/// The width of jrnl's rich console, following rich's own rules:
+/// the `COLUMNS` environment variable when it is all digits, else
+/// 80 on a dumb terminal, else the size of the first terminal among
+/// stdin/stdout/stderr, else 80. Only the calendar exporter renders
+/// to the console width.
+fn console_width() -> usize {
+    if let Ok(v) = std::env::var("COLUMNS") {
+        if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(n) = v.parse::<usize>() {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+    }
+    use std::io::IsTerminal;
+    if std::io::stdout().is_terminal() && is_dumb_term() {
+        return 80;
+    }
+    // rich probes stdin, stdout, stderr (in that order) for a
+    // terminal size.
+    for size in [
+        terminal_size::terminal_size_of(&std::io::stdin()),
+        terminal_size::terminal_size_of(&std::io::stdout()),
+        terminal_size::terminal_size_of(&std::io::stderr()),
+    ] {
+        if let Some((w, _)) = size {
+            if w.0 > 0 {
+                return w.0 as usize;
+            }
+        }
+    }
+    80
+}
+
+/// How jrnl's rich console styles output on stdout, following
+/// rich's colour detection: no styling when stdout is not a
+/// terminal or the terminal is dumb, bold-only when `NO_COLOR`
+/// is set (rich strips colours but keeps bold), full colour
+/// otherwise.
+fn console_color() -> jrnl_rs::calendar::CalColor {
+    use jrnl_rs::calendar::CalColor;
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() || is_dumb_term() {
+        return CalColor::Plain;
+    }
+    match std::env::var("NO_COLOR") {
+        Ok(v) if !v.is_empty() => CalColor::BoldOnly,
+        _ => CalColor::Full,
+    }
 }
 
 /// jrnl's TagExporter: counts are per-entry (an entry carrying a tag
@@ -1863,7 +2492,7 @@ fn search_mode(
 ) -> Result<()> {
     let filters = build_filters(cli, config, text)?;
     let mut indices = filtered_indices(&loaded.journal, &filters, cli, config);
-    if let Some(n) = cli.limit {
+    if let Some(n) = limit_n(cli) {
         if indices.len() > n {
             indices = indices.split_off(indices.len() - n);
         }
@@ -1898,7 +2527,7 @@ fn search_mode(
         }
         // Later actions see the journal as it now stands.
         indices = filtered_indices(&loaded.journal, &filters, cli, config);
-        if let Some(n) = cli.limit {
+        if let Some(n) = limit_n(cli) {
             if indices.len() > n {
                 indices = indices.split_off(indices.len() - n);
             }
@@ -1908,7 +2537,7 @@ fn search_mode(
         action_delete(config, journal_cfg, loaded, path, &indices, &mut counts)?;
         display_state = loaded.journal.entries.clone();
         indices = filtered_indices(&loaded.journal, &filters, cli, config);
-        if let Some(n) = cli.limit {
+        if let Some(n) = limit_n(cli) {
             if indices.len() > n {
                 indices = indices.split_off(indices.len() - n);
             }
@@ -1966,7 +2595,7 @@ fn print_found_count(cli: &Cli, found: usize) {
         }
         return;
     }
-    if cli.limit == Some(found) {
+    if limit_n(cli) == Some(found) {
         return;
     }
     let msg = if found == 1 {
