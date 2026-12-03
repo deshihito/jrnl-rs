@@ -12,9 +12,8 @@
 //     the `-3` shortcut for `-n 3` are accepted via argv preprocessing,
 //     exactly like jrnl's own parser does.
 //
-// Out of scope for v1 (each bails with an explicit "not yet implemented"
-// error): natural-language dates ('last monday'), exports other than
-// tags/short/pretty display, and --import.
+// Out of scope (each bails with an explicit "not yet implemented"
+// error): --import and Folder/DayOne-format journals.
 //
 // Encrypted journals are supported: jrnl v3 files are read and written,
 // legacy v1/v2 files are read and upgraded to v3 on the next save,
@@ -26,12 +25,14 @@ use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, Local, NaiveDateTime};
 use clap::{ArgAction, Parser};
 
 use jrnl_rs::encryption::{self, EncryptSetting, Format};
 use jrnl_rs::entry::{strftime_to_chrono, Entry};
+use jrnl_rs::export::{export_entry, export_journal, is_export_format, make_filename, ExportOptions};
 use jrnl_rs::journal::Journal;
+use jrnl_rs::timeparse::parse_date;
 
 // The library crate does not (yet) re-export the config module, so the
 // binary includes it directly.
@@ -157,7 +158,7 @@ struct Cli {
         long,
         visible_alias = "export",
         value_name = "TYPE",
-        help = "Display entries in an alternate format (v1: pretty, short, tags)"
+        help = "Display entries in an alternate format (see jrnl's EXPORT_FORMATS)"
     )]
     format: Option<String>,
 
@@ -1180,20 +1181,22 @@ fn prompt_yesno(question: &str, default_yes: bool) -> bool {
 }
 
 /// jrnl honours a leading `date: ` prefix in the first line
-/// (Journal.new_entry). Supported here: ISO-style dates/times plus
-/// today/yesterday/tomorrow/now. Natural-language dates such as
-/// 'last monday' are out of scope for v1 and stay part of the text.
+/// (Journal.new_entry). The candidate before the first ": " goes
+/// through the same date parser as the search filters (jrnl's
+/// `time.parse`), so natural-language dates like 'last monday' work
+/// here too; when it does not parse, the text is left alone.
 fn extract_date_prefix(raw: &str, config: &Config) -> (NaiveDateTime, String) {
     let now = Local::now().naive_local();
     let first_line_end = raw.find('\n').unwrap_or(raw.len());
     let first_line = &raw[..first_line_end];
     if let Some(colon) = first_line.find(": ") {
         if colon > 0 {
-            if let Some(date) = parse_datetime_loose(
+            if let Some(date) = parse_date(
                 first_line[..colon].trim(),
+                now,
                 config.default_hour,
                 config.default_minute,
-                now,
+                false,
             ) {
                 let rest = raw[colon + 2..].trim_start().to_string();
                 return (date, rest);
@@ -1237,10 +1240,16 @@ fn build_filters(cli: &Cli, config: &Config, text: &[String]) -> Result<Filters>
     };
 
     if let Some(on) = &cli.on_date {
-        let d = parse_filter_date(on, dh, dm, now)
-            .ok_or_else(|| anyhow!("could not parse date: {on}"))?;
-        f.start = Some(day_start(d.date()));
-        f.end = Some(day_end(d.date()));
+        // jrnl parses -on as both a start (default time) and an end
+        // (inclusive), so a bare date covers that whole day.
+        f.start = Some(
+            parse_date(on, now, dh, dm, false)
+                .ok_or_else(|| anyhow!("could not parse date: {on}"))?,
+        );
+        f.end = Some(
+            parse_date(on, now, dh, dm, true)
+                .ok_or_else(|| anyhow!("could not parse date: {on}"))?,
+        );
     }
     if let Some(from) = &cli.start_date {
         let d = parse_filter_date(from, dh, dm, now)
@@ -1248,10 +1257,11 @@ fn build_filters(cli: &Cli, config: &Config, text: &[String]) -> Result<Filters>
         f.start = Some(d);
     }
     if let Some(to) = &cli.end_date {
-        let d = parse_filter_date(to, dh, dm, now)
+        // jrnl parses -to with inclusive=True: a bare date means
+        // 23:59:59 of that day, a date with a time is used as-is.
+        let d = parse_date(to, now, dh, dm, true)
             .ok_or_else(|| anyhow!("could not parse date: {to}"))?;
-        // jrnl treats -to as inclusive: a bare date means end of day.
-        f.end = Some(if has_time_component(to) { d } else { day_end(d.date()) });
+        f.end = Some(d);
     }
     if cli.today_in_history {
         f.month = Some(now.month());
@@ -1418,24 +1428,21 @@ fn render_entry_list(
     entries: &[&Entry],
 ) -> Result<()> {
     // jrnl: args.export falls back to the (journal-scoped) config's
-    // display_format when --format was not given.
+    // display_format when --format was not given, then to the global
+    // config's (controller._display_search_results).
     let format = cli
         .format
         .as_deref()
         .filter(|f| !f.is_empty())
         .or(journal_cfg.display_format.as_deref())
+        .or(config.display_format.as_deref())
         .unwrap_or("");
+    if !format.is_empty() && !is_export_format(format) {
+        bail!("unknown export format: {format}");
+    }
     let want_tags = cli.tags || format.eq_ignore_ascii_case("tags");
     let want_short = cli.short || format.eq_ignore_ascii_case("short");
-    if !format.is_empty()
-        && !want_tags
-        && !want_short
-        && !format.eq_ignore_ascii_case("pretty")
-        && !format.eq_ignore_ascii_case("jrnl")
-        && !format.eq_ignore_ascii_case("text")
-    {
-        bail!("--format {format} is not yet implemented in jrnl-rs v1 (supported: pretty, short, tags)");
-    }
+    let want_pretty = format.eq_ignore_ascii_case("pretty");
     if entries.is_empty() {
         return Ok(());
     }
@@ -1445,13 +1452,71 @@ fn render_entry_list(
         return Ok(());
     }
 
-    // Journal.pprint: entry strings joined by "\n", then print() adds
-    // the final newline.
-    let out: Vec<String> = entries
-        .iter()
-        .map(|e| pprint_entry(e, config, want_short))
-        .collect();
-    println!("{}", out.join("\n"));
+    if want_short || want_pretty || format.is_empty() {
+        // Journal.pprint: entry strings joined by "\n", then print()
+        // adds the final newline.
+        let out: Vec<String> = entries
+            .iter()
+            .map(|e| pprint_entry(e, config, want_short))
+            .collect();
+        println!("{}", out.join("\n"));
+        return Ok(());
+    }
+
+    // The generic exporter path (jrnl: exporter.export(journal,
+    // args.filename), printed with print()).
+    let owned: Vec<Entry> = entries.iter().map(|e| (*e).clone()).collect();
+    let opts = ExportOptions {
+        timeformat: config.timeformat.clone(),
+        tagsymbols: config.tagsymbols.clone(),
+        linewrap: config.linewrap,
+    };
+    match &cli.file {
+        None => {
+            let out = export_journal(format, &owned, &opts)?;
+            println!("{out}");
+        }
+        Some(path) if path.is_dir() => {
+            // Split files: one file per entry, named by date + slug.
+            for e in &owned {
+                let mut entry = e.clone();
+                // jrnl truncates the title and retries when the file
+                // name is too long for the filesystem.
+                loop {
+                    let target = path.join(make_filename(format, &entry));
+                    let content = export_entry(format, &entry, &opts)?;
+                    match std::fs::write(&target, &content) {
+                        Ok(()) => break,
+                        Err(err) => {
+                            // jrnl retries with a halved title on
+                            // ENAMETOOLONG (36), ENOENT (2) and
+                            // EINVAL (22).
+                            let too_long = matches!(err.raw_os_error(), Some(36 | 2 | 22));
+                            let title_len = entry.title.chars().count();
+                            if too_long && title_len > 1 {
+                                let half: String =
+                                    entry.title.chars().take(title_len / 2).collect();
+                                entry.title = half;
+                            } else {
+                                return Err(err).with_context(|| {
+                                    format!("failed to write {}", target.display())
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            eprintln!("Journal exported to {}", path.display());
+            println!();
+        }
+        Some(path) => {
+            let out = export_journal(format, &owned, &opts)?;
+            std::fs::write(path, &out)
+                .with_context(|| format!("failed to write {}", path.display()))?;
+            eprintln!("Journal exported to {}", path.display());
+            println!();
+        }
+    }
     Ok(())
 }
 
@@ -1747,7 +1812,7 @@ fn action_change_time(
     let date_str = cli.change_time.as_deref().unwrap_or("now");
     // jrnl parses the target date with time.parse and no default
     // hour/minute, so a bare date means midnight.
-    let date = parse_datetime_loose(date_str, 0, 0, now)
+    let date = parse_date(date_str, now, 0, 0, false)
         .ok_or_else(|| anyhow!("could not parse date: {date_str}"))?;
     for &i in &chosen {
         loaded.journal.entries[i].date = date;
@@ -2322,114 +2387,16 @@ fn apply_config_overrides(config: &mut Config, pairs: &[String]) {
 
 // ---------- date parsing ----------
 
-fn day_start(d: NaiveDate) -> NaiveDateTime {
-    d.and_time(NaiveTime::default())
-}
-
-fn day_end(d: NaiveDate) -> NaiveDateTime {
-    d.and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap())
-}
-
-fn has_time_component(s: &str) -> bool {
-    let s = s.trim();
-    s.contains('T') || s.matches(':').count() >= 1 && s.chars().any(|c| c.is_ascii_digit()) && s.len() > 10
-}
-
-/// Parse the date strings jrnl-rs v1 supports for filters and entry
-/// prefixes: ISO dates/datetimes and today/yesterday/tomorrow/now.
-/// When no time is present, `default_hour:default_minute` is used
-/// (jrnl's behaviour for entry dates).
+/// Filter dates go through jrnl's `time.parse` semantics, as
+/// reimplemented in `jrnl_rs::timeparse` (the non-inclusive form;
+/// `-to` and `-on`'s end use the inclusive form directly).
 fn parse_filter_date(
     s: &str,
     default_hour: u32,
     default_minute: u32,
     now: NaiveDateTime,
 ) -> Option<NaiveDateTime> {
-    parse_datetime_loose(s, default_hour, default_minute, now)
-}
-
-fn parse_datetime_loose(
-    s: &str,
-    default_hour: u32,
-    default_minute: u32,
-    now: NaiveDateTime,
-) -> Option<NaiveDateTime> {
-    let lower = s.trim().to_lowercase();
-    match lower.as_str() {
-        "now" => return Some(now),
-        "today" => {
-            return NaiveDateTime::new(
-                now.date(),
-                NaiveTime::from_hms_opt(default_hour, default_minute, 0)?,
-            )
-            .into();
-        }
-        "yesterday" => {
-            return NaiveDateTime::new(
-                now.date() - chrono::Duration::days(1),
-                NaiveTime::from_hms_opt(default_hour, default_minute, 0)?,
-            )
-            .into();
-        }
-        "tomorrow" => {
-            return NaiveDateTime::new(
-                now.date() + chrono::Duration::days(1),
-                NaiveTime::from_hms_opt(default_hour, default_minute, 0)?,
-            )
-            .into();
-        }
-        _ => {}
-    }
-
-    const DT_FORMATS: &[&str] = &[
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y/%m/%d %H:%M:%S",
-        "%Y/%m/%d %H:%M",
-        "%m/%d/%Y %H:%M",
-        "%Y-%m-%d %I:%M %p",
-        "%Y-%m-%d %I:%M:%S %p",
-    ];
-    for fmt in DT_FORMATS {
-        if let Ok(dt) = NaiveDateTime::parse_from_str(s.trim(), fmt) {
-            return Some(dt);
-        }
-    }
-    const D_FORMATS: &[&str] = &[
-        "%Y-%m-%d",
-        "%Y/%m/%d",
-        "%m/%d/%Y",
-        "%m-%d-%Y",
-        "%B %d %Y",
-        "%b %d %Y",
-        "%B %d, %Y",
-        "%b %d, %Y",
-        "%Y",
-    ];
-    for fmt in D_FORMATS {
-        if let Ok(d) = NaiveDate::parse_from_str(s.trim(), fmt) {
-            let date = if *fmt == "%Y" {
-                NaiveDate::from_ymd_opt(d.year(), 1, 1)?
-            } else {
-                d
-            };
-            return NaiveDateTime::new(
-                date,
-                NaiveTime::from_hms_opt(default_hour, default_minute, 0)?,
-            )
-            .into();
-        }
-    }
-    // Time-only, e.g. "2pm" / "14:30" (jrnl accepts these for entries).
-    const T_FORMATS: &[&str] = &["%H:%M", "%H:%M:%S", "%I:%M %p", "%I %p", "%I:%M%p"];
-    for fmt in T_FORMATS {
-        if let Ok(t) = NaiveTime::parse_from_str(s.trim(), fmt) {
-            return Some(NaiveDateTime::new(now.date(), t));
-        }
-    }
-    None
+    parse_date(s, now, default_hour, default_minute, false)
 }
 
 #[cfg(test)]
