@@ -4,6 +4,7 @@
 //! The core types are [`Entry`] (one timestamped journal entry) and
 //! [`Journal`] (a whole journal file, with loading, saving and filtering).
 
+pub mod encryption;
 pub mod entry;
 pub mod journal;
 

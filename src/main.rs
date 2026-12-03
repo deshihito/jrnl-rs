@@ -13,25 +13,31 @@
 //     exactly like jrnl's own parser does.
 //
 // Out of scope for v1 (each bails with an explicit "not yet implemented"
-// error): encrypted journals, natural-language dates ('last monday'),
-// exports other than tags/short/pretty display, --edit, --delete,
-// --change-time, --encrypt/--decrypt/--import, templates, and opening
-// $EDITOR when no entry text is given.
+// error): natural-language dates ('last monday'), exports other than
+// tags/short/pretty display, --edit, --delete, --change-time, --import,
+// templates, and opening $EDITOR when no entry text is given.
+//
+// Encrypted journals are supported: jrnl v3 files are read and written,
+// legacy v1/v2 files are read and upgraded to v3 on the next save,
+// mirroring jrnl's `jrnl/encryption/` and `Journal._decrypt`/`_encrypt`.
+// Passwords are prompted on the terminal (never echoed); jrnl's keyring
+// integration is not implemented, so the password is asked every time.
 
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use clap::{ArgAction, Parser};
 
+use jrnl_rs::encryption::{self, EncryptSetting, Format};
 use jrnl_rs::entry::{strftime_to_chrono, Entry};
 use jrnl_rs::journal::Journal;
 
 // The library crate does not (yet) re-export the config module, so the
 // binary includes it directly.
 mod config;
-use crate::config::{Config, JournalConfig};
+use crate::config::{Config, EncryptPersistMode, JournalConfig};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -54,10 +60,10 @@ struct Cli {
     #[arg(long, help = "Show diagnostic information")]
     diagnostic: bool,
 
-    #[arg(long, help = "Encrypt selected journal with a password [not yet implemented]")]
+    #[arg(long, help = "Encrypt selected journal with a password")]
     encrypt: bool,
 
-    #[arg(long, help = "Decrypt selected journal [not yet implemented]")]
+    #[arg(long, help = "Decrypt selected journal")]
     decrypt: bool,
 
     #[arg(long = "import", help = "Import entries from another journal [not yet implemented]")]
@@ -224,8 +230,6 @@ fn preprocess_args(argv: Vec<String>) -> Vec<String> {
 fn run(cli: Cli) -> Result<()> {
     // Standalone commands that are out of scope for v1.
     for (flag, on) in [
-        ("--encrypt", cli.encrypt),
-        ("--decrypt", cli.decrypt),
         ("--import", cli.import),
         ("--edit", cli.edit),
         ("--delete", cli.delete),
@@ -282,7 +286,9 @@ fn run(cli: Cli) -> Result<()> {
 
     // Piped stdin (with no CLI text and no search flags) is entry text,
     // like jrnl. An empty pipe falls through to display mode.
-    if text.is_empty() && !has_search_args(&cli) {
+    // --encrypt/--decrypt never take entry text from stdin (jrnl treats
+    // them as standalone commands; stdin stays free for password entry).
+    if text.is_empty() && !has_search_args(&cli) && !cli.encrypt && !cli.decrypt {
         use std::io::IsTerminal;
         if !std::io::stdin().is_terminal() {
             let mut buf = String::new();
@@ -300,18 +306,19 @@ fn run(cli: Cli) -> Result<()> {
     if cli.debug {
         eprintln!("[debug] journal '{journal_name}': {}", journal_cfg.path.display());
     }
-    if journal_cfg.encrypt {
-        bail!(
-            "journal '{journal_name}' is encrypted; encrypted journals are not yet implemented in jrnl-rs v1"
-        );
+
+    if cli.encrypt {
+        return cmd_encrypt(&cli, &config, journal_cfg);
+    }
+    if cli.decrypt {
+        return cmd_decrypt(&cli, &config, journal_cfg);
     }
 
     let path = journal_cfg.path.clone();
-    let mut journal = Journal::load(&path)
-        .with_context(|| format!("failed to load journal {}", path.display()))?;
+    let mut loaded = load_journal(&path, journal_cfg, &config)?;
 
     if wants_write(&cli, &text, &config) {
-        write_entry(&cli, &config, journal_cfg, &mut journal, &path, &text)
+        write_entry(&cli, &config, journal_cfg, &mut loaded, &path, &text)
     } else if text.is_empty() && journal_prefix_given && !has_search_args(&cli) {
         // `jrnl work:` with nothing else opens the editor in jrnl.
         bail!(
@@ -319,7 +326,7 @@ fn run(cli: Cli) -> Result<()> {
              (pass the entry text on the command line)"
         );
     } else {
-        display_entries(&cli, &config, &journal, &text)
+        display_entries(&cli, &config, &loaded.journal, &text)
     }
 }
 
@@ -375,18 +382,303 @@ fn split_journal_name(config: &Config, text: &[String]) -> (String, bool, Vec<St
     )
 }
 
+// ---------- encrypted journals (jrnl/encryption + Journal._decrypt/_encrypt) ----------
+
+/// A journal loaded from disk, with its encryption state.
+struct LoadedJournal {
+    journal: Journal,
+    /// The journal is stored encrypted (or configured encrypted, so the
+    /// next save encrypts). Saves use jrnl v3 format.
+    encrypted: bool,
+    /// Legacy format the file was read in ("v1" / "v2") when an upgrade
+    /// to v3 is pending on the next save, like jrnl's
+    /// `_upgrade_encryption_from_version`.
+    upgrade_from: Option<&'static str>,
+    /// The password the journal was decrypted with, or that will be
+    /// used to encrypt it. `None` until first needed.
+    password: Option<String>,
+}
+
+fn encrypt_setting(journal_cfg: &JournalConfig) -> EncryptSetting {
+    if !journal_cfg.encrypt {
+        EncryptSetting::Off
+    } else if journal_cfg.encrypt_jrnlv1 {
+        EncryptSetting::JrnlV1
+    } else {
+        EncryptSetting::On
+    }
+}
+
+/// Reads and (if needed) decrypts a journal file, prompting for the
+/// password like jrnl's `BasePasswordEncryption.decrypt`.
+fn load_journal(path: &Path, journal_cfg: &JournalConfig, config: &Config) -> Result<LoadedJournal> {
+    if !path.exists() {
+        return Ok(LoadedJournal {
+            journal: Journal::new(),
+            encrypted: journal_cfg.encrypt,
+            upgrade_from: None,
+            password: None,
+        });
+    }
+    let data = std::fs::read(path)
+        .with_context(|| format!("failed to read journal file {}", path.display()))?;
+    let format = encryption::detect(&data, encrypt_setting(journal_cfg));
+    if format == Format::Plain {
+        let text = String::from_utf8(data)
+            .with_context(|| format!("journal file {} is not valid UTF-8", path.display()))?;
+        let mut journal = Journal::parse(&text);
+        journal.sort();
+        return Ok(LoadedJournal {
+            journal,
+            encrypted: false,
+            upgrade_from: None,
+            password: None,
+        });
+    }
+
+    let (text, password) = decrypt_with_prompts(format, &data)?;
+    let mut journal = if format == Format::V1 {
+        // jrnl 1.x plaintext has unbracketed timestamps; only the
+        // legacy parser reads it correctly (Journal.open in jrnl).
+        Journal::parse_legacy(&text, &config.timeformat)
+    } else {
+        let mut journal = Journal::parse(&text);
+        journal.sort();
+        journal
+    };
+    journal.sort();
+    let upgrade_from = if format == Format::V3 {
+        None
+    } else {
+        format.version()
+    };
+    if let Some(version) = upgrade_from {
+        // MsgText.LegacyEncryptionJournalOpened (messages go to stderr
+        // in jrnl).
+        eprintln!(
+            "The journal \"{}\" uses the legacy {} encryption format. Save a\n\
+             change to the journal to upgrade to more secure encryption.",
+            journal_cfg.name, version
+        );
+    }
+    Ok(LoadedJournal {
+        journal,
+        encrypted: true,
+        upgrade_from,
+        password: Some(password),
+    })
+}
+
+/// Saves the journal, encrypting as v3 when the journal is encrypted —
+/// jrnl's `Journal.write`. A pending legacy upgrade is applied (and
+/// persisted to the config) here, as in jrnl's `_encrypt`.
+fn save_loaded(
+    loaded: &mut LoadedJournal,
+    config: &Config,
+    journal_cfg: &JournalConfig,
+    path: &Path,
+) -> Result<()> {
+    // jrnl's Entry.__str__ stamps entries with the config's timeformat,
+    // so saving re-stamps the whole file in that format.
+    let text = loaded.journal.to_text_with_format(&config.timeformat);
+    if !loaded.encrypted && !journal_cfg.encrypt {
+        return write_bytes(path, text.as_bytes());
+    }
+
+    if let Some(version) = loaded.upgrade_from {
+        // MsgText.EncryptionUpgrading
+        eprintln!(
+            "Upgrading \"{}\" from {} to v3 encryption.",
+            journal_cfg.name, version
+        );
+    }
+    let password = match &loaded.password {
+        Some(p) => p.clone(),
+        None => {
+            let p = create_password(&journal_cfg.name)?;
+            loaded.password = Some(p.clone());
+            p
+        }
+    };
+    write_bytes(path, &encryption::encrypt_v3(&text, &password))?;
+
+    if let Some(version) = loaded.upgrade_from.take() {
+        // MsgText.EncryptionUpgraded, then jrnl persists
+        // `encrypt: true` (flush_pending_config_updates).
+        eprintln!(
+            "Successfully upgraded \"{}\" from {} to v3 encryption.",
+            journal_cfg.name, version
+        );
+        config::persist_encrypt(
+            config.source_path.as_deref(),
+            &journal_cfg.name,
+            true,
+            EncryptPersistMode::InPlace,
+        )?;
+    }
+    loaded.encrypted = true;
+    Ok(())
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, bytes)
+        .with_context(|| format!("failed to write journal file {}", path.display()))
+}
+
+// ---------- password prompts (jrnl/prompt.py) ----------
+
+/// Prompts for a password without echo, like jrnl's getpass-based
+/// prompts: the prompt goes to stderr, input is read from the terminal
+/// when one is usable, otherwise from stdin. (Python's getpass falls
+/// back to stdin when /dev/tty can't be opened; rpassword alone does
+/// not, so the fallback is explicit here.)
+fn prompt_hidden(prompt: &str) -> Result<String> {
+    use std::io::IsTerminal;
+    eprint!("{prompt}");
+    let tty_usable = std::io::stdin().is_terminal()
+        || std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .is_ok();
+    if tty_usable {
+        match rpassword::read_password() {
+            Ok(pw) => {
+                eprintln!();
+                return Ok(pw);
+            }
+            Err(e) => {
+                if std::io::stdin().is_terminal() {
+                    return Err(e).context("failed to read password");
+                }
+                // Fall through to the stdin path, like getpass.
+            }
+        }
+    }
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("failed to read password")?;
+    Ok(line
+        .trim_end_matches(|c| c == '\n' || c == '\r')
+        .to_string())
+}
+
+/// jrnl's `BasePasswordEncryption.decrypt` + `prompt_password`: prompt,
+/// retry on failure with "Wrong password, try again", and give up
+/// after 3 attempts with "Too many attempts with wrong password".
+fn decrypt_with_prompts(format: Format, data: &[u8]) -> Result<(String, String)> {
+    let mut attempts = 0;
+    let mut password = prompt_hidden("Password: ")?;
+    attempts += 1;
+    loop {
+        if let Some(text) = encryption::decrypt(format, data, &password) {
+            return Ok((text, password));
+        }
+        if attempts >= 3 {
+            bail!("Too many attempts with wrong password");
+        }
+        eprintln!("Wrong password, try again");
+        password = prompt_hidden("Password: ")?;
+        attempts += 1;
+    }
+}
+
+/// jrnl's `create_password`: ask twice, reject empty passwords and
+/// mismatches, repeat until confirmed. (jrnl additionally offers to
+/// store the password in the OS keychain; jrnl-rs does not implement
+/// keyring storage, so nothing is stored.)
+fn create_password(journal_name: &str) -> Result<String> {
+    loop {
+        let pw = prompt_hidden(&format!("Enter password for journal '{journal_name}': "))?;
+        if pw.is_empty() {
+            eprintln!("Password can't be empty!");
+            continue;
+        }
+        let confirm = prompt_hidden("Enter password again: ")?;
+        if pw == confirm {
+            return Ok(pw);
+        }
+        eprintln!("Passwords did not match, please try again");
+    }
+}
+
+// ---------- --encrypt / --decrypt (jrnl/commands.py postconfig_*) ----------
+
+fn cmd_encrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Result<()> {
+    let path = journal_cfg.path.clone();
+    let loaded = load_journal(&path, journal_cfg, config)?;
+
+    // If the journal is already encrypted, jrnl decrypts it on open
+    // (above) and re-encrypts under a new password.
+    if journal_cfg.encrypt {
+        println!(
+            "Journal {} is already encrypted. Create a new password.",
+            journal_cfg.name
+        );
+    }
+    let password = create_password(&journal_cfg.name)?;
+    let text = loaded.journal.to_text_with_format(&config.timeformat);
+    let out = cli.file.clone().unwrap_or_else(|| path.clone());
+    write_bytes(&out, &encryption::encrypt_v3(&text, &password))?;
+    // MsgText.JournalEncryptedTo
+    eprintln!("Journal encrypted to {}", out.display());
+
+    // Update the config only when encrypting in place.
+    if cli.file.is_none() {
+        config::persist_encrypt(
+            config.source_path.as_deref(),
+            &journal_cfg.name,
+            true,
+            EncryptPersistMode::ForceLocal,
+        )?;
+    }
+    Ok(())
+}
+
+fn cmd_decrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Result<()> {
+    if !journal_cfg.encrypt {
+        // MsgText.JournalNotEncrypted
+        bail!("Journal \"{}\" is not encrypted", journal_cfg.name);
+    }
+    let path = journal_cfg.path.clone();
+    let loaded = load_journal(&path, journal_cfg, config)?;
+    let text = loaded.journal.to_text_with_format(&config.timeformat);
+    let out = cli.file.clone().unwrap_or_else(|| path.clone());
+    write_bytes(&out, text.as_bytes())?;
+    // MsgText.JournalDecryptedTo
+    eprintln!("Journal decrypted to {}", out.display());
+
+    // Update the config only when decrypting in place.
+    if cli.file.is_none() {
+        config::persist_encrypt(
+            config.source_path.as_deref(),
+            &journal_cfg.name,
+            false,
+            EncryptPersistMode::ForceLocal,
+        )?;
+    }
+    Ok(())
+}
+
 // ---------- writing ----------
 
 fn write_entry(
     cli: &Cli,
     config: &Config,
     journal_cfg: &JournalConfig,
-    journal: &mut Journal,
+    loaded: &mut LoadedJournal,
     path: &PathBuf,
     text: &[String],
 ) -> Result<()> {
     let _ = cli;
-    let _ = journal_cfg;
     let raw = text.join(" ");
     if raw.trim().is_empty() {
         bail!(
@@ -399,13 +691,8 @@ fn write_entry(
     // Entry::from_text performs jrnl's title/body split and starred
     // detection on the raw entry text.
     let entry = Entry::from_text(date, &body_text);
-    journal.add(entry);
-    // jrnl's Entry.__str__ stamps entries with the config's timeformat,
-    // so saving re-stamps the whole file in that format.
-    journal
-        .save_with_format(path, &config.timeformat)
-        .with_context(|| format!("failed to save journal {}", path.display()))?;
-    Ok(())
+    loaded.journal.add(entry);
+    save_loaded(loaded, config, journal_cfg, path)
 }
 
 /// jrnl honours a leading `date: ` prefix in the first line
@@ -1071,8 +1358,12 @@ fn apply_config_overrides(config: &mut Config, pairs: &[String]) {
                 }
             }
             "encrypt" => {
-                if let Ok(b) = value.parse() {
+                if value == "jrnlv1" {
+                    config.encrypt = true;
+                    config.encrypt_jrnlv1 = true;
+                } else if let Ok(b) = value.parse() {
                     config.encrypt = b;
+                    config.encrypt_jrnlv1 = false;
                 }
             }
             _ => {
@@ -1085,8 +1376,12 @@ fn apply_config_overrides(config: &mut Config, pairs: &[String]) {
                                     j.path = crate::config::expand_path(value);
                                 }
                                 "encrypt" => {
-                                    if let Ok(b) = value.parse() {
+                                    if value == "jrnlv1" {
+                                        j.encrypt = true;
+                                        j.encrypt_jrnlv1 = true;
+                                    } else if let Ok(b) = value.parse() {
                                         j.encrypt = b;
+                                        j.encrypt_jrnlv1 = false;
                                     }
                                 }
                                 "editor" => j.editor = Some(value.clone()),

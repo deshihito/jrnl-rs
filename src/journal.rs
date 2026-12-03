@@ -271,6 +271,78 @@ impl Journal {
         Journal { entries }
     }
 
+    /// Parses a jrnl 1.x ("legacy") journal text, following
+    /// `LegacyJournal._parse`: entry headers are bare timestamps in the
+    /// configured `timeformat` at the start of a line, with no square
+    /// brackets. jrnl uses this parser for the plaintext recovered from
+    /// v1-encrypted journals, whose entries predate the bracketed
+    /// format. Lines that look like new-format headers are escaped with
+    /// a leading space so they stay part of the entry body.
+    pub fn parse_legacy(text: &str, timeformat: &str) -> Journal {
+        let chrono_fmt = crate::entry::strftime_to_chrono(timeformat);
+        // jrnl measures the header width from today's date rendered in
+        // the configured format.
+        let date_length = chrono::Local::now()
+            .format(&chrono_fmt)
+            .to_string()
+            .chars()
+            .count();
+
+        let mut raw_entries: Vec<(NaiveDateTime, String, bool)> = Vec::new();
+        let mut current: Option<(NaiveDateTime, String, bool)> = None;
+
+        for line in text.lines() {
+            let line = line.trim_end();
+            let candidate: String = line.chars().take(date_length).collect();
+            let parsed = if candidate.chars().count() == date_length {
+                NaiveDateTime::parse_from_str(&candidate, &chrono_fmt).ok()
+            } else {
+                None
+            };
+            match parsed {
+                Some(date) => {
+                    if let Some(prev) = current.take() {
+                        raw_entries.push(prev);
+                    }
+                    let starred = line.ends_with('*');
+                    let work = if starred {
+                        &line[..line.len() - '*'.len_utf8()]
+                    } else {
+                        line
+                    };
+                    let piece: String = work.chars().skip(date_length + 1).collect();
+                    current = Some((date, format!("{piece}\n"), starred));
+                }
+                None => {
+                    if let Some((_, body, _)) = &mut current {
+                        // Escape lines that look like bracketed headers.
+                        if line.starts_with('[') && line.contains(']') {
+                            body.push(' ');
+                        }
+                        body.push_str(line);
+                        body.push('\n');
+                    }
+                }
+            }
+        }
+        if let Some(prev) = current.take() {
+            raw_entries.push(prev);
+        }
+
+        let mut journal = Journal {
+            entries: raw_entries
+                .into_iter()
+                .map(|(date, text, starred)| {
+                    let mut entry = Entry::from_text(date, &text);
+                    entry.starred |= starred;
+                    entry
+                })
+                .collect(),
+        };
+        journal.sort();
+        journal
+    }
+
     /// Serializes like jrnl's `Journal._to_text`: entries joined by "\n"
     /// (each entry string already ends with a newline, so entries are
     /// separated by one blank line). Uses the `Journal` class's built-in

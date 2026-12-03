@@ -50,10 +50,14 @@ Implemented:
 - `--tags`, `--list`, `--diagnostic`, `--config-override`
 - Journal file format, including timestamps written with the configured
   `timeformat` (default `"%F %r"`)
+- Encrypted journals: jrnl v3 format is read and written; legacy v1 and
+  v2 files are read and upgraded to v3 on the next save. `--encrypt`
+  and `--decrypt` are supported. Passwords are prompted on the terminal
+  and are not stored (jrnl's keyring integration is not implemented)
 
 Not implemented. These exit with a `not yet implemented` message:
 
-- Encrypted journals, `--encrypt`, `--decrypt`, `--import`
+- `--import`
 - Export formats other than pretty / short / tags
 - `--edit`, `--delete`, `--change-time`, `--template`
 - Natural-language dates (e.g. `last monday`)
