@@ -1427,7 +1427,7 @@ fn cmd_encrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Resul
     let out = cli.file.clone().unwrap_or_else(|| path.clone());
     write_bytes(&out, &encryption::encrypt_v3(&text, &password))?;
     // MsgText.JournalEncryptedTo
-    eprintln!("Journal encrypted to {}", out.display());
+    print_boxed_msg(&format!("Journal encrypted to {}", out.display()), None);
 
     // Update the config only when encrypting in place.
     if cli.file.is_none() {
@@ -1454,7 +1454,7 @@ fn cmd_decrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Resul
     if formats::detect_kind(&path, journal_cfg.encrypt) != JournalKind::Single {
         let mut loaded = load_journal(&path, journal_cfg, config)?;
         save_loaded(&mut loaded, config, journal_cfg, &path)?;
-        eprintln!("Journal decrypted to {}", path.display());
+        print_boxed_msg(&format!("Journal decrypted to {}", path.display()), None);
         if cli.file.is_none() {
             config::persist_encrypt(
                 config.source_path.as_deref(),
@@ -1470,7 +1470,7 @@ fn cmd_decrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Resul
     let out = cli.file.clone().unwrap_or_else(|| path.clone());
     write_bytes(&out, text.as_bytes())?;
     // MsgText.JournalDecryptedTo
-    eprintln!("Journal decrypted to {}", out.display());
+    print_boxed_msg(&format!("Journal decrypted to {}", out.display()), None);
 
     // Update the config only when decrypting in place.
     if cli.file.is_none() {
