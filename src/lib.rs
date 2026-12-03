@@ -8,8 +8,10 @@ pub mod calendar;
 pub mod encryption;
 pub mod entry;
 pub mod export;
+pub mod formats;
 pub mod journal;
 pub mod timeparse;
 
-pub use entry::{split_title, Entry, DEFAULT_TAG_SYMBOLS, TIME_FORMAT};
+pub use entry::{split_title, CreatorInfo, Entry, DEFAULT_TAG_SYMBOLS, TIME_FORMAT};
+pub use formats::JournalKind;
 pub use journal::{parse_date_blob, Filter, Journal};
