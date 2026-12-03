@@ -62,13 +62,21 @@ Implemented:
   v2 files are read and upgraded to v3 on the next save. `--encrypt`
   and `--decrypt` are supported. Passwords are prompted on the terminal
   every time
+- Folder-format journals: a directory of `YYYY/MM/DD.txt` files is
+  read and written as one journal. The folder layout determines each
+  entry's date, and on save only the dates of changed entries are
+  rewritten, as in jrnl
+- DayOne-format journals: `.dayone` packages (XML plist `.doentry`
+  files) are read and written, including UUIDs, time zones, tags,
+  starred flags and Creator attributes. On save only changed entries'
+  files are rewritten, and deleted entries' files are removed.
+  The format is detected from the journal path the same way jrnl
+  detects it. Folder and DayOne journals cannot be encrypted
 
 Not implemented:
 
 - Keyring integration: passwords are not stored in the OS keychain,
   and jrnl's prompt to store a new password is not shown
-- Folder-format and DayOne-format journals (only the single-file
-  plain-text format is supported)
 - Automatic config-file upgrade: jrnl rewrites old config files to the
   newest version on startup; jrnl-rs reads them without rewriting
 - Some error messages differ from jrnl's, in particular the wording of
@@ -88,7 +96,7 @@ machine. Full method and results: [BENCHMARK.md](BENCHMARK.md).
 | Write one entry | 330.4 ms | 5.4 ms |
 
 Peak memory (RSS) for display: 25,328 KiB (Python) vs 11,416 KiB
-(Rust). Release binary size: 2.50 MB, single file.
+(Rust). Release binary size: 4.87 MB, single file.
 
 Output equivalence with jrnl v4.6 was verified byte-for-byte on the
 read commands listed in BENCHMARK.md, and file compatibility was

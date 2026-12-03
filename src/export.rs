@@ -335,7 +335,7 @@ fn json_escape(s: &str) -> String {
 }
 
 fn entry_to_json(entry: &Entry, opts: &ExportOptions) -> Json {
-    Json::Object(vec![
+    let mut fields = vec![
         ("title".into(), Json::Str(entry.title.clone())),
         ("body".into(), Json::Str(entry.body.clone())),
         (
@@ -357,7 +357,37 @@ fn entry_to_json(entry: &Entry, opts: &ExportOptions) -> Json {
             ),
         ),
         ("starred".into(), Json::Bool(entry.starred)),
-    ])
+    ];
+    // jrnl's JSON exporter adds the DayOne attributes when the entry
+    // carries them (hasattr checks in json_exporter.py).
+    if let Some(uuid) = &entry.uuid {
+        fields.push(("uuid".into(), Json::Str(uuid.clone())));
+    }
+    if let Some(creator) = &entry.creator {
+        let mut creator_fields: Vec<(String, Json)> = Vec::new();
+        if let Some(v) = &creator.device_agent {
+            creator_fields.push(("device_agent".into(), Json::Str(v.clone())));
+        }
+        if let Some(v) = &creator.generation_date {
+            creator_fields.push((
+                "generation_date".into(),
+                Json::Str(v.format("%Y-%m-%d %H:%M:%S").to_string()),
+            ));
+        }
+        if let Some(v) = &creator.host_name {
+            creator_fields.push(("host_name".into(), Json::Str(v.clone())));
+        }
+        if let Some(v) = &creator.os_agent {
+            creator_fields.push(("os_agent".into(), Json::Str(v.clone())));
+        }
+        if let Some(v) = &creator.software_agent {
+            creator_fields.push(("software_agent".into(), Json::Str(v.clone())));
+        }
+        if !creator_fields.is_empty() {
+            fields.push(("creator".into(), Json::Object(creator_fields)));
+        }
+    }
+    Json::Object(fields)
 }
 
 fn json_journal(entries: &[Entry], opts: &ExportOptions) -> String {

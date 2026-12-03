@@ -20,6 +20,9 @@ base64 = "0.22"
 rand = "0.8"
 rpassword = "7"
 keyring = { version = "3", features = ["async-secret-service", "crypto-rust"] }
+plist = "1.10.5"
+chrono-tz = "0.10.4"
+iana-time-zone = "0.1.65"
 
 [[bin]]
 name = "jrnl"

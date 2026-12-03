@@ -12,8 +12,11 @@
 //     the `-3` shortcut for `-n 3` are accepted via argv preprocessing,
 //     exactly like jrnl's own parser does.
 //
-// Out of scope (each bails with an explicit "not yet implemented"
-// error): Folder/DayOne-format journals.
+// Folder and DayOne-format journals are supported, mirroring
+// `jrnl/journals/FolderJournal.py` and `DayOneJournal.py`; the format
+// is detected from the journal path's shape, as in jrnl's
+// `open_journal`. Neither format can be encrypted. `--import` is
+// supported, mirroring jrnl's importer.
 //
 // Encrypted journals are supported: jrnl v3 files are read and written,
 // legacy v1/v2 files are read and upgraded to v3 on the next save,
@@ -32,6 +35,7 @@ use clap::{ArgAction, Parser};
 
 use jrnl_rs::encryption::{self, EncryptSetting, Format};
 use jrnl_rs::entry::{strftime_to_chrono, Entry};
+use jrnl_rs::formats::{self, DayOneMeta, JournalKind};
 use jrnl_rs::export::{export_entry, export_journal, is_export_format, make_filename, ExportOptions};
 use jrnl_rs::journal::Journal;
 use jrnl_rs::timeparse::parse_date;
@@ -479,6 +483,33 @@ struct LoadedJournal {
     /// The password the journal was decrypted with, or that will be
     /// used to encrypt it. `None` until first needed.
     password: Option<String>,
+    /// The storage format detected from the journal path's shape
+    /// (jrnl's `open_journal`).
+    kind: JournalKind,
+    /// Folder journals: load-time (datetime, content fingerprint)
+    /// pairs, diffed on save to find the dates jrnl would rewrite.
+    folder_snapshot: Vec<(NaiveDateTime, String)>,
+    /// DayOne journals: per-UUID fingerprints from load time, used to
+    /// tell modified entries from untouched ones on save.
+    dayone_snapshot: std::collections::HashMap<String, String>,
+    /// DayOne journals: per-UUID extended attributes (Location /
+    /// Weather / source file).
+    dayone_meta: std::collections::HashMap<String, DayOneMeta>,
+}
+
+impl LoadedJournal {
+    fn empty(kind: JournalKind, encrypted: bool) -> Self {
+        LoadedJournal {
+            journal: Journal::new(),
+            encrypted,
+            upgrade_from: None,
+            password: None,
+            kind,
+            folder_snapshot: Default::default(),
+            dayone_snapshot: Default::default(),
+            dayone_meta: Default::default(),
+        }
+    }
 }
 
 fn encrypt_setting(journal_cfg: &JournalConfig) -> EncryptSetting {
@@ -491,16 +522,55 @@ fn encrypt_setting(journal_cfg: &JournalConfig) -> EncryptSetting {
     }
 }
 
-/// Reads and (if needed) decrypts a journal file, prompting for the
-/// password like jrnl's `BasePasswordEncryption.decrypt`.
+/// MsgText.ConfigEncryptedForUnencryptableJournalType: jrnl warns when
+/// a Folder/DayOne journal is configured with `encrypt: true`, then
+/// opens it unencrypted anyway.
+fn warn_encrypt_on_unencryptable(journal_cfg: &JournalConfig) {
+    print_boxed_msg(
+        &format!(
+            "The config for journal \"{}\" has 'encrypt' set to true, but this type\n\
+             of journal can't be encrypted. Please fix your config file.",
+            journal_cfg.name
+        ),
+        None,
+    );
+}
+
+/// Reads and (if needed) decrypts a journal, prompting for the
+/// password like jrnl's `BasePasswordEncryption.decrypt`. The storage
+/// format is detected from the path's shape first, as in jrnl's
+/// `open_journal`.
 fn load_journal(path: &Path, journal_cfg: &JournalConfig, config: &Config) -> Result<LoadedJournal> {
+    let kind = formats::detect_kind(path, journal_cfg.encrypt);
+    match kind {
+        JournalKind::Folder => {
+            if journal_cfg.encrypt {
+                warn_encrypt_on_unencryptable(journal_cfg);
+            }
+            let mut loaded = LoadedJournal::empty(kind, false);
+            if path.is_dir() {
+                let (journal, snapshot) = formats::load_folder(path)?;
+                loaded.journal = journal;
+                loaded.folder_snapshot = snapshot;
+            }
+            return Ok(loaded);
+        }
+        JournalKind::DayOne => {
+            if journal_cfg.encrypt {
+                warn_encrypt_on_unencryptable(journal_cfg);
+            }
+            let mut loaded = LoadedJournal::empty(kind, false);
+            let tag_symbol = config.tagsymbols.chars().next().unwrap_or('@');
+            let dayone = formats::load_dayone(path, tag_symbol)?;
+            loaded.journal = dayone.journal;
+            loaded.dayone_snapshot = dayone.snapshot;
+            loaded.dayone_meta = dayone.meta;
+            return Ok(loaded);
+        }
+        JournalKind::Single => {}
+    }
     if !path.exists() {
-        return Ok(LoadedJournal {
-            journal: Journal::new(),
-            encrypted: journal_cfg.encrypt,
-            upgrade_from: None,
-            password: None,
-        });
+        return Ok(LoadedJournal::empty(kind, journal_cfg.encrypt));
     }
     let data = std::fs::read(path)
         .with_context(|| format!("failed to read journal file {}", path.display()))?;
@@ -510,12 +580,9 @@ fn load_journal(path: &Path, journal_cfg: &JournalConfig, config: &Config) -> Re
             .with_context(|| format!("journal file {} is not valid UTF-8", path.display()))?;
         let mut journal = Journal::parse(&text);
         journal.sort();
-        return Ok(LoadedJournal {
-            journal,
-            encrypted: false,
-            upgrade_from: None,
-            password: None,
-        });
+        let mut loaded = LoadedJournal::empty(kind, false);
+        loaded.journal = journal;
+        return Ok(loaded);
     }
 
     let (text, password) = decrypt_with_prompts(format, &data, &journal_cfg.name)?;
@@ -543,23 +610,47 @@ fn load_journal(path: &Path, journal_cfg: &JournalConfig, config: &Config) -> Re
             journal_cfg.name, version
         );
     }
-    Ok(LoadedJournal {
-        journal,
-        encrypted: true,
-        upgrade_from,
-        password: Some(password),
-    })
+    let mut loaded = LoadedJournal::empty(kind, true);
+    loaded.journal = journal;
+    loaded.upgrade_from = upgrade_from;
+    loaded.password = Some(password);
+    Ok(loaded)
 }
 
 /// Saves the journal, encrypting as v3 when the journal is encrypted —
 /// jrnl's `Journal.write`. A pending legacy upgrade is applied (and
-/// persisted to the config) here, as in jrnl's `_encrypt`.
+/// persisted to the config) here, as in jrnl's `_encrypt`. Folder and
+/// DayOne journals save through their own writers and are never
+/// encrypted.
 fn save_loaded(
     loaded: &mut LoadedJournal,
     config: &Config,
     journal_cfg: &JournalConfig,
     path: &Path,
 ) -> Result<()> {
+    match loaded.kind {
+        JournalKind::Folder => {
+            return formats::save_folder(
+                &loaded.journal,
+                path,
+                &config.timeformat,
+                &loaded.folder_snapshot,
+            );
+        }
+        JournalKind::DayOne => {
+            let outcome = formats::save_dayone(
+                &mut loaded.journal,
+                path,
+                &config.tagsymbols,
+                &loaded.dayone_snapshot,
+                &loaded.dayone_meta,
+            )?;
+            loaded.dayone_snapshot = outcome.snapshot;
+            loaded.dayone_meta = outcome.meta;
+            return Ok(());
+        }
+        JournalKind::Single => {}
+    }
     // jrnl's Entry.__str__ stamps entries with the config's timeformat,
     // so saving re-stamps the whole file in that format.
     let text = loaded.journal.to_text_with_format(&config.timeformat);
@@ -752,6 +843,20 @@ fn create_password(journal_name: &str) -> Result<String> {
 
 fn cmd_encrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Result<()> {
     let path = journal_cfg.path.clone();
+    // MsgText.CannotEncryptJournalType: Folder and DayOne journals
+    // can't be encrypted (jrnl's postconfig_encrypt raises on
+    // can_be_encrypted == False).
+    let kind = formats::detect_kind(&path, journal_cfg.encrypt);
+    if kind != JournalKind::Single {
+        bail!(
+            "The journal {} can't be encrypted because it is a\n\
+             {} journal.\n\n\
+             To encrypt it, create a new journal referencing a file, export\n\
+             this journal to the new journal, then encrypt the new journal.",
+            journal_cfg.name,
+            kind.class_name()
+        );
+    }
     let loaded = load_journal(&path, journal_cfg, config)?;
 
     // If the journal is already encrypted, jrnl decrypts it on open
@@ -793,6 +898,24 @@ fn cmd_decrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Resul
         bail!("Journal \"{}\" is not encrypted", journal_cfg.name);
     }
     let path = journal_cfg.path.clone();
+    // Folder/DayOne journals are never encrypted; with `encrypt: true`
+    // in the config, jrnl's postconfig_decrypt just rewrites the
+    // journal in place (its own writer ignores the encryption flag)
+    // and clears the config value.
+    if formats::detect_kind(&path, journal_cfg.encrypt) != JournalKind::Single {
+        let mut loaded = load_journal(&path, journal_cfg, config)?;
+        save_loaded(&mut loaded, config, journal_cfg, &path)?;
+        eprintln!("Journal decrypted to {}", path.display());
+        if cli.file.is_none() {
+            config::persist_encrypt(
+                config.source_path.as_deref(),
+                &journal_cfg.name,
+                false,
+                EncryptPersistMode::ForceLocal,
+            )?;
+        }
+        return Ok(());
+    }
     let loaded = load_journal(&path, journal_cfg, config)?;
     let text = loaded.journal.to_text_with_format(&config.timeformat);
     let out = cli.file.clone().unwrap_or_else(|| path.clone());
@@ -1996,6 +2119,19 @@ fn action_edit(
         .map(|(_, e)| e.clone())
         .collect();
 
+    if loaded.kind == JournalKind::DayOne {
+        return action_edit_dayone(
+            config,
+            journal_cfg,
+            loaded,
+            path,
+            &editor,
+            &selected,
+            others,
+            counts,
+        );
+    }
+
     let editable = Journal {
         entries: selected.clone(),
     }
@@ -2038,6 +2174,127 @@ fn action_edit(
     loaded.journal.sort();
     save_loaded(loaded, config, journal_cfg, path)?;
     Ok(())
+}
+
+/// jrnl's DayOne edit flow (`DayOne.editable_str` /
+/// `DayOne.parse_editable_str`): the editable text carries each
+/// entry's UUID on a `# <uuid>` line, and edited entries are matched
+/// back to stored ones by UUID. Selected entries whose UUID line
+/// disappears are deleted; edited text without a UUID line does not
+/// create new entries. (jrnl's DayOne `parse_editable_str` never
+/// increments its change counters; the counts here follow the generic
+/// journal's behaviour instead.)
+fn action_edit_dayone(
+    config: &Config,
+    journal_cfg: &JournalConfig,
+    loaded: &mut LoadedJournal,
+    path: &PathBuf,
+    editor: &str,
+    selected: &[Entry],
+    others: Vec<Entry>,
+    counts: &mut ChangeCounts,
+) -> Result<()> {
+    let editable = selected
+        .iter()
+        .map(|e| {
+            format!(
+                "{}\n# {}\n",
+                e.to_string_with_format(&config.timeformat),
+                e.uuid.clone().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let cfg_template = journal_cfg
+        .template
+        .clone()
+        .or_else(|| config.template.clone());
+    let edited = match get_text_from_editor(editor, &editable, cfg_template.as_deref()) {
+        Ok(text) => text,
+        Err(e) if e.to_string() == NO_TEXT_MARKER => {
+            print_boxed_msg(MSG_NO_EDITS_JOURNAL_NOT_DELETED, None);
+            bail!("");
+        }
+        Err(e) => return Err(e),
+    };
+
+    let parsed = Journal::parse(&edited);
+    let mut by_uuid: std::collections::HashMap<String, Entry> = Default::default();
+    for mut e in parsed.entries {
+        if let Some(uuid) = extract_dayone_uuid(&mut e) {
+            by_uuid.insert(uuid, e);
+        }
+    }
+
+    let mut kept: Vec<Entry> = Vec::new();
+    for old in selected {
+        let Some(uuid) = old.uuid.clone() else {
+            kept.push(old.clone());
+            continue;
+        };
+        match by_uuid.remove(&uuid) {
+            None => counts.deleted += 1,
+            Some(new) => {
+                let mut updated = old.clone();
+                let text_tags = new.tags_with_symbols(&config.tagsymbols);
+                let tags_changed = match &old.tags_override {
+                    Some(old_tags) => *old_tags != text_tags,
+                    None => !text_tags.is_empty(),
+                };
+                if !entry_eq_jrnl(&new, old) || tags_changed {
+                    counts.modified += 1;
+                }
+                updated.title = new.title;
+                updated.body = new.body;
+                updated.date = new.date;
+                updated.starred = new.starred;
+                // DayOne tags live outside the text; jrnl tries to
+                // keep stored tags that no longer appear in the body
+                // (its implementation raises TypeError in that case —
+                // the union here is the intended behaviour).
+                if old.tags_override.is_some() || !text_tags.is_empty() {
+                    let mut merged_tags = old.tags_override.clone().unwrap_or_default();
+                    for t in text_tags {
+                        if !merged_tags.contains(&t) {
+                            merged_tags.push(t);
+                        }
+                    }
+                    merged_tags.sort();
+                    updated.tags_override = Some(merged_tags);
+                }
+                kept.push(updated);
+            }
+        }
+    }
+
+    let mut merged = others;
+    merged.extend(kept);
+    loaded.journal.entries = merged;
+    loaded.journal.sort();
+    save_loaded(loaded, config, journal_cfg, path)?;
+    Ok(())
+}
+
+/// Extracts the `# <uuid>` marker line from an edited DayOne entry's
+/// body (jrnl's `_get_and_remove_uuid_from_entry`): the first line
+/// matching `^ *?# ([a-zA-Z0-9]+) *?$` is removed and the body
+/// right-stripped.
+fn extract_dayone_uuid(entry: &mut Entry) -> Option<String> {
+    let lines: Vec<&str> = entry.body.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()) {
+                let uuid = rest.to_string();
+                let mut kept = lines.clone();
+                kept.remove(i);
+                entry.body = kept.join("\n").trim_end().to_string();
+                return Some(uuid);
+            }
+        }
+    }
+    None
 }
 
 // ---------- rich-style word wrapping (jrnl's wrap_with_ansi_colors) ----------

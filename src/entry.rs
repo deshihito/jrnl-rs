@@ -27,6 +27,20 @@ pub const TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
 /// Default tag symbols, jrnl's default `tagsymbols` config value.
 pub const DEFAULT_TAG_SYMBOLS: &str = "@";
 
+/// DayOne "Creator" attributes, mirroring the optional `creator_*`
+/// attributes on jrnl's DayOne entries (`jrnl/journals/DayOneJournal.py`).
+/// A field is `None` when the corresponding plist key was absent, which
+/// is how jrnl's `hasattr` checks behave. `generation_date` is a naive
+/// UTC datetime, exactly as plistlib returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreatorInfo {
+    pub device_agent: Option<String>,
+    pub generation_date: Option<NaiveDateTime>,
+    pub host_name: Option<String>,
+    pub os_agent: Option<String>,
+    pub software_agent: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub date: NaiveDateTime,
@@ -34,6 +48,18 @@ pub struct Entry {
     pub body: String,
     /// True when the title line ends with `*` (jrnl's "starred" flag).
     pub starred: bool,
+    /// DayOne entry UUID (jrnl's `entry.uuid` attribute). `None` for
+    /// entries that did not come from a DayOne journal and have not
+    /// been written to one yet.
+    pub uuid: Option<String>,
+    /// Tags stored outside the entry text, as DayOne does: when set,
+    /// these are the entry's tags (jrnl sets `entry._tags` directly
+    /// from the plist `Tags` array, replacing the text-parsed tags).
+    /// Each tag carries its symbol prefix and is lowercased.
+    pub tags_override: Option<Vec<String>>,
+    /// DayOne Creator attributes; `None` for entries that did not come
+    /// from a DayOne journal.
+    pub creator: Option<CreatorInfo>,
 }
 
 impl Entry {
@@ -44,6 +70,9 @@ impl Entry {
             title: title.into(),
             body: body.into(),
             starred: false,
+            uuid: None,
+            tags_override: None,
+            creator: None,
         }
     }
 
@@ -80,6 +109,9 @@ impl Entry {
             title,
             body,
             starred,
+            uuid: None,
+            tags_override: None,
+            creator: None,
         }
     }
 
@@ -103,6 +135,11 @@ impl Entry {
     /// (so `bob@example.com` yields no tag), and the tag name may contain
     /// word characters plus `- + * # /`.
     pub fn tags_with_symbols(&self, symbols: &str) -> Vec<String> {
+        // DayOne entries carry their tags outside the text; jrnl
+        // replaces the parsed tags with the stored ones outright.
+        if let Some(tags) = &self.tags_override {
+            return tags.clone();
+        }
         let text = self.fulltext();
         let chars: Vec<char> = text.chars().collect();
         let mut out: Vec<String> = Vec::new();
