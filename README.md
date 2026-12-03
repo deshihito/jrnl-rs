@@ -74,7 +74,11 @@ Implemented:
   keyring when one is available (service `jrnl`, username = the journal
   name), storing a new password is offered the way jrnl offers it, and
   jrnl's "Keyring backend not found" panel is shown when no backend
-  exists; otherwise the password is prompted on the terminal
+  exists; otherwise the password is prompted on the terminal.
+  Interoperability against a live Secret Service backend
+  (gnome-keyring) was verified in both directions with jrnl v4.6:
+  a password stored by jrnl is retrieved by jrnl-rs, and a password
+  stored by jrnl-rs is retrieved by jrnl
 - `--import` merges entries from another jrnl file (`--file`, or stdin),
   skipping duplicates, as in jrnl
 - Folder-format journals: a directory of `YYYY/MM/DD.txt` files is
@@ -90,12 +94,6 @@ Implemented:
 
 Not implemented, or intentionally different:
 
-- Keyring interoperability with a real keyring backend is unverified:
-  the implementation and the service/username coordinates match
-  jrnl's, and the no-backend behaviour (the warning panel above) was
-  verified against jrnl, but this environment has no Secret Service
-  daemon, so an actual store/retrieve round trip against a live
-  backend has not been tested
 - A few places where jrnl v4.6 itself errors are not reproduced:
   for example `--delete` on a DayOne journal and the `xml` export
   (jrnl crashes on the latter; jrnl-rs writes the intended output)
