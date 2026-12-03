@@ -39,6 +39,13 @@ pub struct ExportOptions {
     pub tagsymbols: String,
     /// jrnl's `linewrap` config value; 0 means "use the default".
     pub linewrap: usize,
+    /// Width of jrnl's rich console (the terminal width of stdout,
+    /// or 80 when piped); only the calendar exporter uses it.
+    pub console_width: usize,
+    /// How jrnl's rich console styles its output (full colour,
+    /// bold-only under `NO_COLOR`, or plain); only the calendar
+    /// exporter uses it.
+    pub console_color: crate::calendar::CalColor,
 }
 
 impl Default for ExportOptions {
@@ -47,6 +54,8 @@ impl Default for ExportOptions {
             timeformat: "%F %r".to_string(),
             tagsymbols: "#@".to_string(),
             linewrap: 79,
+            console_width: 80,
+            console_color: crate::calendar::CalColor::Plain,
         }
     }
 }
@@ -151,7 +160,11 @@ pub fn export_journal(
             .map(|e| fancy_entry(e, opts))
             .collect::<ExportResult<Vec<_>>>()?
             .join("\n")),
-        "calendar" | "heatmap" => Ok(crate::calendar::calendar_journal(entries)),
+        "calendar" | "heatmap" => Ok(crate::calendar::calendar_render(
+            entries,
+            opts.console_width,
+            opts.console_color,
+        )),
         other => Err(ExportError::Message(format!(
             "no exporter for format '{other}'"
         ))),
@@ -929,6 +942,7 @@ mod tests {
             timeformat: "%Y-%m-%d %H:%M".to_string(),
             tagsymbols: "#@".to_string(),
             linewrap: 79,
+            ..Default::default()
         }
     }
 

@@ -56,6 +56,16 @@ Implemented:
 - Dates: natural-language input such as `last monday`, `3 days ago`,
   or `jan 12` is parsed the way jrnl parses it
 - `--tags`, `--list`, `--diagnostic`, `--config-override`
+- Automatic config-file upgrade: a config missing default keys (or
+  with an older `version`) is completed and rewritten on load, with
+  jrnl's "Configuration updated" notice
+- Argument errors match jrnl's argparse for the common cases
+  (unknown flags, missing option values, `--config-override` arity,
+  invalid `-n` / `--format` values, ambiguous abbreviations), with
+  the same exit code 2; `--help` and `--version` print jrnl's texts
+- The `calendar` / `heatmap` export follows the width and colour
+  support of the terminal, like jrnl's rich console (80 columns and
+  no colour when piped)
 - Journal file format, including timestamps written with the configured
   `timeformat` (default `"%F %r"`)
 - Encrypted journals: jrnl v3 format is read and written; legacy v1 and
@@ -69,11 +79,8 @@ Not implemented:
   and jrnl's prompt to store a new password is not shown
 - Folder-format and DayOne-format journals (only the single-file
   plain-text format is supported)
-- Automatic config-file upgrade: jrnl rewrites old config files to the
-  newest version on startup; jrnl-rs reads them without rewriting
-- Some error messages differ from jrnl's, in particular the wording of
-  generic date/argument parse errors
-- The `calendar` export does not adapt to the terminal width
+- Some error messages still differ from jrnl's, in particular the
+  wording of generic date parse errors
 - `--import` (exits with a `not yet implemented` message)
 
 ## Benchmark
@@ -100,7 +107,7 @@ verified in both directions.
 cargo test
 ```
 
-65 tests, including round-trip parsing tests that use jrnl's own test
+70 tests, including round-trip parsing tests that use jrnl's own test
 journal files.
 
 ## License
