@@ -17,8 +17,11 @@ use std::fmt;
 
 use chrono::NaiveDateTime;
 
-/// Default timestamp format used in journal files (`%Y-%m-%d %H:%M` in
-/// strftime notation), jrnl's default `timeformat` config value.
+/// Timestamp format used by [`Entry`]'s `Display` impl: the jrnl
+/// `Journal` class's built-in fallback `timeformat` (`%Y-%m-%d %H:%M`).
+/// Note the config-file default is different (`"%F %r"`); serialization
+/// for real journals goes through [`Entry::to_string_with_format`] with
+/// the configured value.
 pub const TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
 
 /// Default tag symbols, jrnl's default `tagsymbols` config value.
@@ -136,23 +139,73 @@ fn is_tag_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || matches!(c, '-' | '+' | '*' | '#' | '/')
 }
 
-impl fmt::Display for Entry {
-    /// Serializes exactly like jrnl's `Entry.__str__`: the bracketed
-    /// timestamp, the title (right-stripped of newlines/spaces), a ` *`
-    /// suffix when starred, then the body on the following line when it is
-    /// non-blank, and a single trailing newline.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Entry {
+    /// Serializes like jrnl's `Entry.__str__`, but formats the timestamp
+    /// with the given strftime-style `timeformat` (jrnl's config value;
+    /// `Entry.__str__` uses `journal.config["timeformat"]`, whose
+    /// config-file default is `"%F %r"`).
+    pub fn to_string_with_format(&self, timeformat: &str) -> String {
+        self.serialize(&strftime_to_chrono(timeformat))
+    }
+
+    fn serialize(&self, chrono_fmt: &str) -> String {
         let title = self.title.trim_end_matches(['\n', ' ']);
-        write!(f, "[{}] {}", self.date.format(TIME_FORMAT), title)?;
+        let mut out = format!("[{}] {}", self.date.format(chrono_fmt), title);
         if self.starred {
-            write!(f, " *")?;
+            out.push_str(" *");
         }
         let body = self.body.trim_end_matches(['\n', ' ']);
         if !body.is_empty() {
-            write!(f, "\n{}", body)?;
+            out.push('\n');
+            out.push_str(body);
         }
-        writeln!(f)
+        out.push('\n');
+        out
     }
+}
+
+impl fmt::Display for Entry {
+    /// Serializes exactly like jrnl's `Entry.__str__` with the journal
+    /// class's built-in default timeformat (`%Y-%m-%d %H:%M`): the
+    /// bracketed timestamp, the title (right-stripped of newlines/spaces),
+    /// a ` *` suffix when starred, then the body on the following line
+    /// when it is non-blank, and a single trailing newline.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.serialize(TIME_FORMAT))
+    }
+}
+
+/// Translates a strftime-style format (as used by jrnl's config) into a
+/// chrono format string. Covers the tokens jrnl documents plus the
+/// composite ones (%F, %r, %R, %T, %D) that chrono lacks.
+pub fn strftime_to_chrono(fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len() * 2);
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push_str("%%"),
+            Some('F') => out.push_str("%Y-%m-%d"),
+            Some('r') => out.push_str("%I:%M:%S %p"),
+            Some('R') => out.push_str("%H:%M"),
+            Some('T') => out.push_str("%H:%M:%S"),
+            Some('D') => out.push_str("%m/%d/%y"),
+            Some('P') => out.push_str("%p"),
+            Some('l') => out.push_str("%I"),
+            Some('k') => out.push_str("%H"),
+            Some('e') => out.push_str("%d"),
+            Some('s') => out.push_str("%s"),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
 }
 
 /// Sentence terminals from jrnl's SENTENCE_SPLITTER (Segtok-based).
@@ -284,6 +337,27 @@ mod tests {
         let mut e = Entry::new(dt(2020, 8, 31, 14, 32), "Starred title.", "");
         e.starred = true;
         assert_eq!(e.to_string(), "[2020-08-31 14:32] Starred title. *\n");
+    }
+
+    #[test]
+    fn serialize_with_config_timeformat() {
+        // jrnl's config-file default timeformat is "%F %r"; Entry.__str__
+        // uses it, producing e.g. [2026-12-04 02:57:19 AM].
+        let date = NaiveDate::from_ymd_opt(2026, 12, 4)
+            .unwrap()
+            .and_hms_opt(2, 57, 19)
+            .unwrap();
+        let e = Entry::new(date, "ベンチ書き込みエントリ @bench", "");
+        assert_eq!(
+            e.to_string_with_format("%F %r"),
+            "[2026-12-04 02:57:19 AM] ベンチ書き込みエントリ @bench\n"
+        );
+    }
+
+    #[test]
+    fn strftime_translation() {
+        assert_eq!(strftime_to_chrono("%F %r"), "%Y-%m-%d %I:%M:%S %p");
+        assert_eq!(strftime_to_chrono("%Y-%m-%d %H:%M"), "%Y-%m-%d %H:%M");
     }
 
     #[test]

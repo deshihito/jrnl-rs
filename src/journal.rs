@@ -28,6 +28,10 @@ const DATETIME_FORMATS: &[&str] = &[
     "%d.%m.%Y %H:%M",
     "%Y-%m-%d %H:%M:%S",
     "%d.%m.%Y %H:%M:%S",
+    // jrnl's config-file default timeformat "%F %r" (with seconds), and
+    // the same without seconds.
+    "%Y-%m-%d %I:%M:%S %p",
+    "%Y-%m-%d %I:%M %p",
 ];
 const DATE_ONLY_FORMATS: &[&str] = &["%Y-%m-%d", "%d.%m.%Y"];
 
@@ -269,7 +273,8 @@ impl Journal {
 
     /// Serializes like jrnl's `Journal._to_text`: entries joined by "\n"
     /// (each entry string already ends with a newline, so entries are
-    /// separated by one blank line).
+    /// separated by one blank line). Uses the `Journal` class's built-in
+    /// default timeformat; see [`Journal::to_text_with_format`].
     pub fn to_text(&self) -> String {
         self.entries
             .iter()
@@ -278,9 +283,32 @@ impl Journal {
             .join("\n")
     }
 
+    /// Like [`Journal::to_text`], but each entry's timestamp is written
+    /// with the given strftime-style `timeformat` — what jrnl does on
+    /// save, since `Entry.__str__` uses `journal.config["timeformat"]`
+    /// (config-file default `"%F %r"`). Saving therefore re-stamps every
+    /// entry in the configured format, exactly like jrnl.
+    pub fn to_text_with_format(&self, timeformat: &str) -> String {
+        self.entries
+            .iter()
+            .map(|e| e.to_string_with_format(timeformat))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Writes the journal to `path`, creating parent directories if
     /// needed.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        self.save_text(path, self.to_text())
+    }
+
+    /// Like [`Journal::save`], but serializes with the given
+    /// strftime-style `timeformat` (jrnl's config value).
+    pub fn save_with_format<P: AsRef<Path>>(&self, path: P, timeformat: &str) -> Result<()> {
+        self.save_text(path, self.to_text_with_format(timeformat))
+    }
+
+    fn save_text<P: AsRef<Path>>(&self, path: P, text: String) -> Result<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -288,7 +316,7 @@ impl Journal {
                     .with_context(|| format!("failed to create directory {}", parent.display()))?;
             }
         }
-        fs::write(path, self.to_text())
+        fs::write(path, text)
             .with_context(|| format!("failed to write journal file {}", path.display()))?;
         Ok(())
     }
@@ -448,6 +476,28 @@ mod tests {
         );
         let reparsed = Journal::parse(&j.to_text());
         assert_eq!(reparsed.entries, j.entries);
+    }
+
+    #[test]
+    fn parse_config_timeformat_stamps() {
+        // Files written by jrnl with the config-file default timeformat
+        // ("%F %r") carry stamps like [2026-12-04 02:57:19 AM].
+        let j = Journal::parse("[2026-12-04 02:57:19 AM] ベンチ書き込みエントリ @bench\n");
+        assert_eq!(j.len(), 1);
+        let date = NaiveDate::from_ymd_opt(2026, 12, 4)
+            .unwrap()
+            .and_hms_opt(2, 57, 19)
+            .unwrap();
+        assert_eq!(j.entries[0].date, date);
+        assert_eq!(j.entries[0].title, "ベンチ書き込みエントリ @bench");
+    }
+
+    #[test]
+    fn roundtrip_config_timeformat_is_byte_identical() {
+        const TEXT: &str = "[2023-01-01 07:07:00 PM] 今日は作業を進めた 読書した。\nテストを書いた @rust メモ。\n\n[2023-01-02 01:07:00 PM] 買った 会議があった。\n";
+        let j = Journal::parse(TEXT);
+        assert_eq!(j.len(), 2);
+        assert_eq!(j.to_text_with_format("%F %r"), TEXT);
     }
 
     #[test]

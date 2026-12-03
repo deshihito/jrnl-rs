@@ -25,7 +25,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use clap::{ArgAction, Parser};
 
-use jrnl_rs::entry::Entry;
+use jrnl_rs::entry::{strftime_to_chrono, Entry};
 use jrnl_rs::journal::Journal;
 
 // The library crate does not (yet) re-export the config module, so the
@@ -400,8 +400,10 @@ fn write_entry(
     // detection on the raw entry text.
     let entry = Entry::from_text(date, &body_text);
     journal.add(entry);
+    // jrnl's Entry.__str__ stamps entries with the config's timeformat,
+    // so saving re-stamps the whole file in that format.
     journal
-        .save(path)
+        .save_with_format(path, &config.timeformat)
         .with_context(|| format!("failed to save journal {}", path.display()))?;
     Ok(())
 }
@@ -634,46 +636,358 @@ fn display_entries(cli: &Cli, config: &Config, journal: &Journal, text: &[String
         }
     }
 
-    if want_tags {
-        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-        for e in &entries {
-            for t in e.tags_with_symbols(&config.tagsymbols) {
-                *counts.entry(t.to_string().to_lowercase()).or_default() += 1;
-            }
-        }
-        let mut rows: Vec<(String, usize)> = counts.into_iter().collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (tag, count) in rows {
-            println!("{tag}: {count}");
-        }
+    // jrnl's controller prints nothing at all when no entries match.
+    if entries.is_empty() {
         return Ok(());
     }
 
-    let mut out: Vec<String> = Vec::new();
-    for e in &entries {
-        out.push(format_entry(e, config, want_short));
+    if want_tags {
+        print_tags(&entries, config);
+        return Ok(());
     }
-    if !out.is_empty() {
-        println!("{}", out.join("\n\n"));
-    }
+
+    // Journal.pprint: entry strings joined by "\n", then print() adds
+    // the final newline.
+    let out: Vec<String> = entries
+        .iter()
+        .map(|e| pprint_entry(e, config, want_short))
+        .collect();
+    println!("{}", out.join("\n"));
     Ok(())
 }
 
-fn format_entry(entry: &Entry, config: &Config, short: bool) -> String {
+/// jrnl's TagExporter: counts are per-entry (an entry carrying a tag
+/// twice still counts once), sorted by (count, tag) descending, each
+/// line `"{tag:20} : {count}"` (the tag padded to 20 characters).
+fn print_tags(entries: &[&Entry], config: &Config) {
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for e in entries {
+        for t in e.tags_with_symbols(&config.tagsymbols) {
+            *counts.entry(t.to_lowercase()).or_default() += 1;
+        }
+    }
+    if counts.is_empty() {
+        println!("[No tags found in journal.]");
+        return;
+    }
+    let mut rows: Vec<(usize, String)> = counts
+        .into_iter()
+        .map(|(tag, n)| (n, tag))
+        .collect();
+    rows.sort_by(|a, b| b.cmp(a));
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|(n, tag)| format!("{tag:20} : {n}"))
+        .collect();
+    println!("{}", lines.join("\n"));
+}
+
+/// A faithful port of jrnl's `Entry.pprint` (with the default "none"
+/// colors, where colorize/highlight are the identity): the timestamp is
+/// formatted with the config timeformat and printed *without* brackets,
+/// title and body are word-wrapped at `linewrap` columns the way rich
+/// wraps them, and body lines get the indent character prefix.
+fn pprint_entry(entry: &Entry, config: &Config, short: bool) -> String {
     let chrono_fmt = strftime_to_chrono(&config.timeformat);
     let date_str = entry.date.format(&chrono_fmt).to_string();
+
+    if short {
+        // pprint(short=True) takes the unwrapped branch and returns
+        // just "date title" (title rstripped of newlines), no trailing
+        // newline of its own.
+        return format!("{} {}", date_str, entry.title.trim_end_matches('\n'));
+    }
+
     let indent = if config.indent_character.is_empty() {
         String::new()
     } else {
         format!("{} ", config.indent_character.trim_end())
     };
-    let mut lines = vec![format!("[{date_str}] {}", entry.title.trim_end())];
-    if !short {
-        for line in entry.body.lines() {
-            lines.push(format!("{indent}{line}"));
+
+    let body = &entry.body;
+    // jrnl: has_body = len(body) > 20 or body is not all blanks/newlines.
+    let has_body = body.chars().count() > 20 || !body.chars().all(|c| c == ' ' || c == '\n');
+
+    let (title_part, body_part);
+    if config.linewrap > 0 {
+        let columns = config.linewrap;
+        title_part = wrap_text(&format!("{} {}", date_str, entry.title), columns);
+        let body_trimmed = body.trim_end_matches([' ', '\n']);
+        let body_width = columns.saturating_sub(indent.chars().count());
+        let wrapped = wrap_text(body_trimmed, body_width);
+        body_part = if indent.is_empty() || wrapped.is_empty() {
+            wrapped
+        } else {
+            wrapped
+                .split('\n')
+                .map(|line| format!("{indent}{line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+    } else {
+        title_part = format!("{} {}", date_str, entry.title.trim_end_matches('\n'));
+        body_part = body.trim_end_matches(['\n', ' ']).to_string();
+    }
+
+    if has_body {
+        format!("{title_part}\n{body_part}\n")
+    } else {
+        format!("{title_part}\n")
+    }
+}
+
+// ---------- rich-style word wrapping (jrnl's wrap_with_ansi_colors) ----------
+//
+// jrnl pretty-prints through rich's Console(width=..., force_terminal=
+// True).print, whose wrapping is rich.text.Text.wrap: split on "\n",
+// expand tabs, break each line with rich._wrap.divide_line, rstrip_end
+// each resulting line, then truncate to the width in cells. Cell widths
+// follow rich's cell table (East Asian Wide/Fullwidth = 2, combining
+// marks and control characters = 0, everything else = 1).
+
+fn char_cell_width(c: char) -> usize {
+    let cp = c as u32;
+    if cp < 32 || (0x7f..0xa0).contains(&cp) {
+        return 0;
+    }
+    if is_zero_width(cp) {
+        return 0;
+    }
+    if is_wide(cp) {
+        return 2;
+    }
+    1
+}
+
+fn is_zero_width(cp: u32) -> bool {
+    matches!(cp,
+        0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x05bf
+        | 0x05c1..=0x05c2 | 0x05c4..=0x05c7 | 0x0610..=0x061a
+        | 0x064b..=0x065f | 0x0670 | 0x06d6..=0x06dc | 0x06df..=0x06e4
+        | 0x06e7..=0x06e8 | 0x06ea..=0x06ed | 0x0e31 | 0x0e34..=0x0e3a
+        | 0x0e47..=0x0e4e | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff
+        | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f)
+}
+
+fn is_wide(cp: u32) -> bool {
+    matches!(cp,
+        0x1100..=0x115f | 0x2329..=0x232a | 0x2e80..=0x303e | 0x3041..=0x33ff
+        | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xa000..=0xa4cf
+        | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe10..=0xfe19
+        | 0xfe30..=0xfe52 | 0xfe54..=0xfe66 | 0xfe68..=0xfe6b
+        | 0xff00..=0xff60 | 0xffe0..=0xffe6 | 0x16fe0..=0x16fe4
+        | 0x16ff0..=0x16ff1 | 0x17000..=0x187f7 | 0x18800..=0x18cd5
+        | 0x1b000..=0x1b152 | 0x1b164..=0x1b167 | 0x1b170..=0x1b2fb
+        | 0x1f004 | 0x1f04c | 0x1f18e | 0x1f191..=0x1f19a
+        | 0x1f200..=0x1f202 | 0x1f210..=0x1f23b | 0x1f240..=0x1f248
+        | 0x1f250..=0x1f251 | 0x1f260..=0x1f265 | 0x1f300..=0x1f320
+        | 0x1f32d..=0x1f335 | 0x1f337..=0x1f37c | 0x1f37e..=0x1f393
+        | 0x1f3a0..=0x1f3ca | 0x1f3cf..=0x1f3d3 | 0x1f3e0..=0x1f3f0
+        | 0x1f3f4 | 0x1f3f8..=0x1f43e | 0x1f440 | 0x1f442..=0x1f4fc
+        | 0x1f4ff..=0x1f53d | 0x1f54b..=0x1f54e | 0x1f550..=0x1f567
+        | 0x1f57a | 0x1f595..=0x1f596 | 0x1f5a4 | 0x1f5fb..=0x1f64f
+        | 0x1f680..=0x1f6c5 | 0x1f6cc | 0x1f6d0..=0x1f6d2
+        | 0x1f6d5..=0x1f6d7 | 0x1f6dc..=0x1f6df | 0x1f6eb..=0x1f6ec
+        | 0x1f6f4..=0x1f6fc | 0x1f7e0..=0x1f7eb | 0x1f7f0
+        | 0x1f90c..=0x1f93a | 0x1f93c..=0x1f945 | 0x1f947..=0x1f978
+        | 0x1f97a | 0x1f981..=0x1f9cb | 0x1f9cd..=0x1f9ff
+        | 0x1fa70..=0x1fa74 | 0x1fa78..=0x1fa7c | 0x1fa80..=0x1fa86
+        | 0x1fa90..=0x1faac | 0x1fab0..=0x1faba | 0x1fac0..=0x1fac5
+        | 0x1fad0..=0x1fad9 | 0x1fae0..=0x1fae7 | 0x1faf0..=0x1faf6
+        | 0x20000..=0x2fffd | 0x30000..=0x3fffd)
+}
+
+fn cell_len(s: &[char]) -> i64 {
+    s.iter().map(|&c| char_cell_width(c) as i64).sum()
+}
+
+/// rich's `cells.chop_cells`: split into chunks whose cell width fits
+/// `width`, cutting before the character that would overflow.
+fn chop_cells(chars: &[char], width: i64) -> Vec<Vec<char>> {
+    let mut lines: Vec<Vec<char>> = Vec::new();
+    let mut current: Vec<char> = Vec::new();
+    let mut line_size: i64 = 0;
+    for &c in chars {
+        let size = char_cell_width(c) as i64;
+        if line_size + size > width {
+            lines.push(std::mem::take(&mut current));
+            line_size = 0;
+        }
+        current.push(c);
+        line_size += size;
+    }
+    if line_size > 0 {
+        lines.push(current);
+    }
+    lines
+}
+
+/// rich's `_wrap.divide_line` with fold=True: returns the character
+/// offsets at which to break `chars` so each line fits `width` cells.
+/// Words are `\s*\S+\s*` chunks (whitespace attaches to its word);
+/// a word's fit is judged by its length without trailing whitespace,
+/// but a placed word advances the offset by its full length.
+fn divide_line(chars: &[char], width: i64) -> Vec<usize> {
+    // Tokenize into words: (start, end) char ranges.
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    while pos < chars.len() {
+        let start = pos;
+        let mut i = pos;
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break; // only whitespace left: regex match fails, no word
+        }
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        words.push((start, i));
+        pos = i;
+    }
+
+    let mut breaks: Vec<usize> = Vec::new();
+    let mut cell_offset: i64 = 0;
+    for (start, end) in words {
+        let word = &chars[start..end];
+        let mut trimmed_len = word.len();
+        while trimmed_len > 0 && word[trimmed_len - 1].is_whitespace() {
+            trimmed_len -= 1;
+        }
+        let word_length = cell_len(&word[..trimmed_len]);
+        let remaining_space = width - cell_offset;
+        if remaining_space >= word_length {
+            cell_offset += cell_len(word);
+        } else if word_length > width {
+            // Fold the word across lines at full width.
+            let folded = chop_cells(word, width);
+            let mut chunk_start = start;
+            let n = folded.len();
+            for (idx, line) in folded.iter().enumerate() {
+                let last = idx + 1 == n;
+                if chunk_start != 0 {
+                    breaks.push(chunk_start);
+                }
+                if last {
+                    cell_offset = cell_len(line);
+                } else {
+                    chunk_start += line.len();
+                }
+            }
+        } else if cell_offset != 0 && start != 0 {
+            breaks.push(start);
+            cell_offset = cell_len(word);
         }
     }
-    lines.join("\n")
+    breaks
+}
+
+/// rich's `Text.rstrip_end`: if the line is longer (in characters)
+/// than `width`, crop trailing whitespace, at most the excess.
+fn rstrip_end(chars: &mut Vec<char>, width: i64) {
+    let text_length = chars.len() as i64;
+    if text_length > width {
+        let excess = text_length - width;
+        let mut ws_count: i64 = 0;
+        for &c in chars.iter().rev() {
+            if c.is_whitespace() {
+                ws_count += 1;
+            } else {
+                break;
+            }
+        }
+        // _re_whitespace searches for whitespace anywhere? rich uses
+        // re.search(r"\s+$") semantics via _re_whitespace on the plain
+        // text; only a trailing run counts.
+        let crop = ws_count.min(excess);
+        if crop > 0 {
+            chars.truncate(chars.len() - crop as usize);
+        }
+    }
+}
+
+/// rich's `set_cell_size` crop: cut the line to exactly `width` cells
+/// (a wide character straddling the boundary is dropped and the gap
+/// padded with one space, matching rich's cell sizing).
+fn truncate_cells(chars: &mut Vec<char>, width: i64) {
+    if cell_len(chars) <= width {
+        return;
+    }
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut size: i64 = 0;
+    for &c in chars.iter() {
+        let w = char_cell_width(c) as i64;
+        if size + w > width {
+            if size < width {
+                out.push(' ');
+            }
+            break;
+        }
+        out.push(c);
+        size += w;
+    }
+    *chars = out;
+}
+
+fn expand_tabs(chars: &[char]) -> Vec<char> {
+    if !chars.contains(&'\t') {
+        return chars.to_vec();
+    }
+    let mut out: Vec<char> = Vec::new();
+    let mut offset: i64 = 0;
+    for &c in chars {
+        if c == '\t' {
+            let pad = 8 - (offset % 8);
+            for _ in 0..pad {
+                out.push(' ');
+            }
+            offset += pad;
+        } else {
+            out.push(c);
+            offset += char_cell_width(c) as i64;
+        }
+    }
+    out
+}
+
+/// Wrap one logical line (no `\n`) to `width` cells, rich-style.
+fn wrap_line(line: &str, width: usize) -> Vec<String> {
+    let width = width as i64;
+    let chars: Vec<char> = line.chars().collect();
+    let chars = expand_tabs(&chars);
+    let breaks = divide_line(&chars, width);
+    let mut segments: Vec<Vec<char>> = Vec::new();
+    let mut prev = 0;
+    for b in breaks {
+        segments.push(chars[prev..b].to_vec());
+        prev = b;
+    }
+    segments.push(chars[prev..].to_vec());
+    segments
+        .into_iter()
+        .map(|mut seg| {
+            rstrip_end(&mut seg, width);
+            truncate_cells(&mut seg, width);
+            seg.into_iter().collect()
+        })
+        .collect()
+}
+
+/// Wrap text (possibly multi-line) to `width` cells, rich-style:
+/// each `\n`-separated line is wrapped independently.
+fn wrap_text(text: &str, width: usize) -> String {
+    if width == 0 {
+        return text.to_string();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        out.extend(wrap_line(line, width));
+    }
+    out.join("\n")
 }
 
 fn print_journals(config: &Config, format: Option<&str>) -> Result<()> {
@@ -898,39 +1212,6 @@ fn parse_datetime_loose(
     None
 }
 
-/// Translate the strftime-style `timeformat` from jrnl's config into a
-/// chrono format string. Covers the tokens jrnl documents plus the
-/// composite ones (%F, %r, %R, %T, %D) that chrono lacks.
-fn strftime_to_chrono(fmt: &str) -> String {
-    let mut out = String::with_capacity(fmt.len() * 2);
-    let mut chars = fmt.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('%') => out.push_str("%%"),
-            Some('F') => out.push_str("%Y-%m-%d"),
-            Some('r') => out.push_str("%I:%M:%S %p"),
-            Some('R') => out.push_str("%H:%M"),
-            Some('T') => out.push_str("%H:%M:%S"),
-            Some('D') => out.push_str("%m/%d/%y"),
-            Some('P') => out.push_str("%p"),
-            Some('l') => out.push_str("%I"),
-            Some('k') => out.push_str("%H"),
-            Some('e') => out.push_str("%d"),
-            Some('s') => out.push_str("%s"),
-            Some(other) => {
-                out.push('%');
-                out.push(other);
-            }
-            None => out.push('%'),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,5 +1250,46 @@ mod tests {
     #[test]
     fn timeformat_translation() {
         assert_eq!(strftime_to_chrono("%F %r"), "%Y-%m-%d %I:%M:%S %p");
+    }
+
+    #[test]
+    fn wrap_matches_rich_on_japanese_body() {
+        // The one wrapping body in the 1000-entry benchmark journal
+        // (entry 744), as produced by rich at width 79 - len("| ") = 77:
+        // the first line keeps its trailing space, the last word moves
+        // to the next line (59 + 19 cells > 77).
+        let body = "今日は作業を進めた テストを書いた 今日は作業を進めた @rust 追加のメモ744行目。";
+        assert_eq!(
+            wrap_text(body, 77),
+            "今日は作業を進めた テストを書いた 今日は作業を進めた @rust \n追加のメモ744行目。"
+        );
+    }
+
+    #[test]
+    fn wrap_short_text_is_unchanged() {
+        assert_eq!(wrap_text("短い 本文です", 77), "短い 本文です");
+        assert_eq!(wrap_text("", 77), "");
+    }
+
+    #[test]
+    fn pprint_has_no_brackets_and_uses_config_timeformat() {
+        let config = Config::default();
+        let date = chrono::NaiveDate::from_ymd_opt(2023, 1, 1)
+            .unwrap()
+            .and_hms_opt(19, 7, 0)
+            .unwrap();
+        let e = Entry::new(
+            date,
+            "今日は作業を進めた 読書した。",
+            "テストを書いた @rust メモ。",
+        );
+        assert_eq!(
+            pprint_entry(&e, &config, false),
+            "2023-01-01 07:07:00 PM 今日は作業を進めた 読書した。\n| テストを書いた @rust メモ。\n"
+        );
+        assert_eq!(
+            pprint_entry(&e, &config, true),
+            "2023-01-01 07:07:00 PM 今日は作業を進めた 読書した。"
+        );
     }
 }
