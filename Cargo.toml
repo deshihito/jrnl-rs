@@ -1,0 +1,20 @@
+[package]
+name = "jrnl-rs"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "A Rust reimplementation of jrnl, the command-line journaling app. Drop-in compatible with jrnl's plain-text journal format and config."
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+anyhow = "1"
+
+[[bin]]
+name = "jrnl"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
