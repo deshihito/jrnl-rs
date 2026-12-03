@@ -13,13 +13,15 @@
 //     exactly like jrnl's own parser does.
 //
 // Out of scope (each bails with an explicit "not yet implemented"
-// error): --import and Folder/DayOne-format journals.
+// error): Folder/DayOne-format journals.
 //
 // Encrypted journals are supported: jrnl v3 files are read and written,
 // legacy v1/v2 files are read and upgraded to v3 on the next save,
 // mirroring jrnl's `jrnl/encryption/` and `Journal._decrypt`/`_encrypt`.
-// Passwords are prompted on the terminal (never echoed); jrnl's keyring
-// integration is not implemented, so the password is asked every time.
+// Passwords are prompted on the terminal (never echoed). Like jrnl, a
+// password stored in the OS keyring (service "jrnl", username = the
+// journal name) is used when available, and a newly created password
+// is offered for keyring storage.
 
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -66,7 +68,7 @@ struct Cli {
     #[arg(long, help = "Decrypt selected journal")]
     decrypt: bool,
 
-    #[arg(long = "import", help = "Import entries from another journal [not yet implemented]")]
+    #[arg(long = "import", help = "Import entries from another journal")]
     import: bool,
 
     #[arg(long, value_name = "FILENAME", help = "File to read from / write to, depending on the command")]
@@ -326,13 +328,6 @@ fn preprocess_args(argv: Vec<String>) -> Vec<String> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    // Standalone commands that are out of scope for v1.
-    for (flag, on) in [("--import", cli.import)] {
-        if on {
-            bail!("{flag} is not yet implemented in jrnl-rs v1");
-        }
-    }
-
     let mut config = Config::load(cli.config_file.as_deref())?;
     apply_config_overrides(&mut config, &cli.config_override);
 
@@ -380,12 +375,14 @@ fn run(cli: Cli) -> Result<()> {
     let stdin_is_tty = std::io::stdin().is_terminal();
     // --encrypt/--decrypt never take entry text from stdin (jrnl treats
     // them as standalone commands; stdin stays free for password entry).
+    // --import reads stdin itself when no --file is given.
     if text.is_empty()
         && !has_search_args(&cli)
         && !has_action_args(&cli)
         && !has_display_args(&cli)
         && !cli.encrypt
         && !cli.decrypt
+        && !cli.import
     {
         if !stdin_is_tty {
             let mut buf = String::new();
@@ -416,6 +413,9 @@ fn run(cli: Cli) -> Result<()> {
     }
     if cli.decrypt {
         return cmd_decrypt(&cli, &config, &journal_cfg);
+    }
+    if cli.import {
+        return cmd_import(&cli, &config, &journal_cfg);
     }
 
     let path = journal_cfg.path.clone();
@@ -518,7 +518,7 @@ fn load_journal(path: &Path, journal_cfg: &JournalConfig, config: &Config) -> Re
         });
     }
 
-    let (text, password) = decrypt_with_prompts(format, &data)?;
+    let (text, password) = decrypt_with_prompts(format, &data, &journal_cfg.name)?;
     let mut journal = if format == Format::V1 {
         // jrnl 1.x plaintext has unbracketed timestamps; only the
         // legacy parser reads it correctly (Journal.open in jrnl).
@@ -577,7 +577,12 @@ fn save_loaded(
     let password = match &loaded.password {
         Some(p) => p.clone(),
         None => {
-            let p = create_password(&journal_cfg.name)?;
+            // jrnl's BasePasswordEncryption.encrypt: a keyring-stored
+            // password is used before asking for a new one.
+            let p = match keyring_get(&journal_cfg.name) {
+                Some(p) => p,
+                None => create_password(&journal_cfg.name)?,
+            };
             loaded.password = Some(p.clone());
             p
         }
@@ -653,10 +658,58 @@ fn prompt_hidden(prompt: &str) -> Result<String> {
         .to_string())
 }
 
-/// jrnl's `BasePasswordEncryption.decrypt` + `prompt_password`: prompt,
-/// retry on failure with "Wrong password, try again", and give up
-/// after 3 attempts with "Too many attempts with wrong password".
-fn decrypt_with_prompts(format: Format, data: &[u8]) -> Result<(String, String)> {
+// ---------- keyring (jrnl/keyring.py) ----------
+
+/// jrnl's `get_keyring_password` wrapper: the stored password for a
+/// journal, or `None`. A missing backend is silent; any other failure
+/// prints jrnl's "Failed to retrieve keyring" error message.
+fn keyring_get(journal_name: &str) -> Option<String> {
+    use jrnl_rs::keyring::KeyringError;
+    match jrnl_rs::keyring::get_password(journal_name) {
+        Ok(password) => password,
+        Err(KeyringError::NoBackend) => None,
+        Err(KeyringError::Other(_)) => {
+            print_boxed_msg("Failed to retrieve keyring", Some("Error"));
+            None
+        }
+    }
+}
+
+/// jrnl's `set_keyring_password` wrapper: store a journal's password,
+/// reporting failures the way jrnl does (a backend-less environment
+/// gets the "Keyring backend not found" warning panel; other failures
+/// the "Failed to retrieve keyring" error panel).
+fn keyring_set(journal_name: &str, password: &str) {
+    use jrnl_rs::keyring::KeyringError;
+    match jrnl_rs::keyring::set_password(journal_name, password) {
+        Ok(()) => {}
+        Err(KeyringError::NoBackend) => print_boxed_msg(
+            "Keyring backend not found.\n\n\
+             Please install one of the supported backends by visiting:\n  \
+             https://pypi.org/project/keyring/",
+            None,
+        ),
+        Err(KeyringError::Other(_)) => {
+            print_boxed_msg("Failed to retrieve keyring", Some("Error"))
+        }
+    }
+}
+
+/// jrnl's `BasePasswordEncryption.decrypt` + `prompt_password`: a
+/// keyring-stored password is tried first; prompting starts only when
+/// there is none (or it does not decrypt). Prompts retry on failure
+/// with "Wrong password, try again", and give up after 3 attempts
+/// with "Too many attempts with wrong password".
+fn decrypt_with_prompts(
+    format: Format,
+    data: &[u8],
+    journal_name: &str,
+) -> Result<(String, String)> {
+    if let Some(password) = keyring_get(journal_name) {
+        if let Some(text) = encryption::decrypt(format, data, &password) {
+            return Ok((text, password));
+        }
+    }
     let mut attempts = 0;
     let mut password = prompt_hidden("Password: ")?;
     attempts += 1;
@@ -674,9 +727,9 @@ fn decrypt_with_prompts(format: Format, data: &[u8]) -> Result<(String, String)>
 }
 
 /// jrnl's `create_password`: ask twice, reject empty passwords and
-/// mismatches, repeat until confirmed. (jrnl additionally offers to
-/// store the password in the OS keychain; jrnl-rs does not implement
-/// keyring storage, so nothing is stored.)
+/// mismatches, repeat until confirmed, then offer to store the
+/// password in the OS keychain (jrnl's `prompt.create_password`,
+/// defaulting to yes).
 fn create_password(journal_name: &str) -> Result<String> {
     loop {
         let pw = prompt_hidden(&format!("Enter password for journal '{journal_name}': "))?;
@@ -686,6 +739,9 @@ fn create_password(journal_name: &str) -> Result<String> {
         }
         let confirm = prompt_hidden("Enter password again: ")?;
         if pw == confirm {
+            if prompt_yesno("Do you want to store the password in your keychain?", true) {
+                keyring_set(journal_name, &pw);
+            }
             return Ok(pw);
         }
         eprintln!("Passwords did not match, please try again");
@@ -699,14 +755,20 @@ fn cmd_encrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Resul
     let loaded = load_journal(&path, journal_cfg, config)?;
 
     // If the journal is already encrypted, jrnl decrypts it on open
-    // (above) and re-encrypts under a new password.
-    if journal_cfg.encrypt {
+    // (above) and re-encrypts under a new password. Otherwise the
+    // write path is jrnl's `BasePasswordEncryption.encrypt`: a
+    // keyring-stored password is used before creating a new one.
+    let password = if journal_cfg.encrypt {
         println!(
             "Journal {} is already encrypted. Create a new password.",
             journal_cfg.name
         );
-    }
-    let password = create_password(&journal_cfg.name)?;
+        create_password(&journal_cfg.name)?
+    } else if let Some(p) = keyring_get(&journal_cfg.name) {
+        p
+    } else {
+        create_password(&journal_cfg.name)?
+    };
     let text = loaded.journal.to_text_with_format(&config.timeformat);
     let out = cli.file.clone().unwrap_or_else(|| path.clone());
     write_bytes(&out, &encryption::encrypt_v3(&text, &password))?;
@@ -747,6 +809,54 @@ fn cmd_decrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Resul
             EncryptPersistMode::ForceLocal,
         )?;
     }
+    Ok(())
+}
+
+// ---------- --import (jrnl/commands.py postconfig_import) ----------
+
+/// jrnl's `--import`: merge entries from another jrnl file (`--file`,
+/// or stdin when omitted) into the selected journal, dropping
+/// duplicates, and report how many entries were imported. The only
+/// import format is `jrnl` (jrnl's `IMPORT_FORMATS`); anything else is
+/// jrnl's ImporterNotFound error.
+fn cmd_import(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Result<()> {
+    let format = cli.format.as_deref().unwrap_or("jrnl");
+    if format != "jrnl" {
+        print_boxed_msg(
+            &format!(
+                "No importer found for file type '{format}'.\n\
+                 '{format}' is likely to be an export-only format."
+            ),
+            Some("Error"),
+        );
+        bail!("");
+    }
+
+    let path = journal_cfg.path.clone();
+    let mut loaded = load_journal(&path, journal_cfg, config)?;
+
+    let other_text = match &cli.file {
+        Some(file) => std::fs::read_to_string(file)
+            .with_context(|| format!("failed to read import file {}", file.display()))?,
+        None => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .lock()
+                .read_to_string(&mut buf)
+                .context("failed to read import input from stdin")?;
+            buf
+        }
+    };
+
+    let imported = Journal::parse(&other_text);
+    let count = loaded.journal.import_entries(imported.entries);
+    save_loaded(&mut loaded, config, journal_cfg, &path)?;
+
+    // MsgText.ImportSummary
+    print_boxed_msg(
+        &format!("{count} imported to {} journal", journal_cfg.name),
+        None,
+    );
     Ok(())
 }
 

@@ -404,6 +404,36 @@ impl Journal {
         self.entries.sort_by(|a, b| a.date.cmp(&b.date));
     }
 
+    /// Merges `imported` entries into this journal — jrnl's
+    /// `Journal.import_`. Duplicates are dropped by jrnl's entry
+    /// equality (stripped title, right-stripped body, date, starred),
+    /// applied to the existing entries as well as the imported ones
+    /// (the original takes a set union of both), and the journal is
+    /// sorted afterwards. Returns the change in entry count, which is
+    /// what jrnl's importer reports (it can be negative when the
+    /// journal itself held duplicates that the union dropped).
+    pub fn import_entries(&mut self, imported: Vec<Entry>) -> i64 {
+        use std::collections::HashSet;
+        fn key(e: &Entry) -> (String, String, NaiveDateTime, bool) {
+            (
+                e.title.trim().to_string(),
+                e.body.trim_end().to_string(),
+                e.date,
+                e.starred,
+            )
+        }
+        let before = self.entries.len() as i64;
+        let mut seen: HashSet<(String, String, NaiveDateTime, bool)> = HashSet::new();
+        self.entries.retain(|e| seen.insert(key(e)));
+        for entry in imported {
+            if seen.insert(key(&entry)) {
+                self.entries.push(entry);
+            }
+        }
+        self.sort();
+        self.entries.len() as i64 - before
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -660,5 +690,45 @@ mod tests {
                 ("@idea".to_string(), 2),
             ]
         );
+    }
+
+    #[test]
+    fn import_entries_merges_and_dedups() {
+        let mut j = Journal::parse(
+            "[2013-06-03 11:07] First\nBody one\n\n[2013-06-04 11:07] Second\nBody two\n",
+        );
+        let imported = Journal::parse(
+            "[2013-06-04 11:07] Second\nBody two\n\n[2013-06-05 11:07] Third\nBody three\n\n[2013-06-05 11:07] Third\nBody three\n",
+        );
+        // One exact duplicate of an existing entry and one duplicate
+        // inside the imported set itself: only "Third" is new.
+        let added = j.import_entries(imported.entries);
+        assert_eq!(added, 1);
+        assert_eq!(j.len(), 3);
+        assert_eq!(j.entries[2].title, "Third");
+    }
+
+    #[test]
+    fn import_entries_equality_ignores_surrounding_whitespace() {
+        // jrnl's Entry.__eq__ compares the stripped title and the
+        // right-stripped body, so an entry that differs only in
+        // trailing whitespace is a duplicate.
+        let mut j = Journal::parse("[2013-06-03 11:07] First\nBody one\n");
+        let imported = vec![Entry::new(
+            dt(2013, 6, 3, 11, 7),
+            "  First  ",
+            "Body one  \n\n",
+        )];
+        assert_eq!(j.import_entries(imported), 0);
+        assert_eq!(j.len(), 1);
+    }
+
+    #[test]
+    fn import_entries_starred_is_part_of_equality() {
+        let mut j = Journal::parse("[2013-06-03 11:07] First\nBody one\n");
+        let mut starred = Entry::new(dt(2013, 6, 3, 11, 7), "First", "Body one");
+        starred.starred = true;
+        assert_eq!(j.import_entries(vec![starred]), 1);
+        assert_eq!(j.len(), 2);
     }
 }

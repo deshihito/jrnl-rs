@@ -6,6 +6,7 @@
 
 pub mod calendar;
 pub mod encryption;
+pub mod keyring;
 pub mod entry;
 pub mod export;
 pub mod journal;

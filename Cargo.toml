@@ -19,6 +19,7 @@ pbkdf2 = "0.12"
 base64 = "0.22"
 rand = "0.8"
 rpassword = "7"
+keyring = { version = "3", features = ["async-secret-service", "crypto-rust"] }
 
 [[bin]]
 name = "jrnl"
