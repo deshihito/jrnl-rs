@@ -14,8 +14,7 @@
 //
 // Out of scope for v1 (each bails with an explicit "not yet implemented"
 // error): natural-language dates ('last monday'), exports other than
-// tags/short/pretty display, --edit, --delete, --change-time, --import,
-// templates, and opening $EDITOR when no entry text is given.
+// tags/short/pretty display, and --import.
 //
 // Encrypted journals are supported: jrnl v3 files are read and written,
 // legacy v1/v2 files are read and upgraded to v3 on the next save,
@@ -73,7 +72,7 @@ struct Cli {
     file: Option<PathBuf>,
 
     // ----- writing -----
-    #[arg(long, value_name = "PATH", help = "Path to a template file [not yet implemented]")]
+    #[arg(long, value_name = "PATH", help = "Path to a template file. Can be a local path, absolute path, or a path relative to $XDG_DATA_HOME/jrnl/templates/")]
     template: Option<String>,
 
     // ----- searching -----
@@ -117,14 +116,32 @@ struct Cli {
     )]
     excluded: Vec<String>,
 
+    /// `-not -starred`: set by argv preprocessing (jrnl's parse_not_arg).
+    #[arg(long = "exclude-starred", hide = true)]
+    exclude_starred: bool,
+
+    /// `-not -tagged`: set by argv preprocessing (jrnl's parse_not_arg).
+    #[arg(long = "exclude-tagged", hide = true)]
+    exclude_tagged: bool,
+
+    /// `-not` with no value and no -starred/-tagged partner: jrnl's
+    /// parser rejects this with "argument -not: expected 1 argument".
+    #[arg(long = "not-missing", hide = true)]
+    not_missing: bool,
+
+    /// `-not-starred` as one token: jrnl's argparse reads it as
+    /// `-n <value>` and rejects the value as an invalid int.
+    #[arg(long = "argparse-not-value-error", hide = true, value_name = "VALUE")]
+    argparse_not_value_error: Option<String>,
+
     #[arg(short = 'n', value_name = "NUMBER", help = "Show a maximum of NUMBER entries")]
     limit: Option<usize>,
 
     // ----- actions on search results -----
-    #[arg(long, help = "Open the selected entries in your editor [not yet implemented]")]
+    #[arg(long, help = "Opens the selected entries in your configured editor")]
     edit: bool,
 
-    #[arg(long, help = "Interactively delete selected entries [not yet implemented]")]
+    #[arg(long, help = "Interactively deletes selected entries")]
     delete: bool,
 
     #[arg(
@@ -132,7 +149,7 @@ struct Cli {
         value_name = "DATE",
         num_args = 0..=1,
         default_missing_value = "now",
-        help = "Change timestamp for selected entries [not yet implemented]"
+        help = "Change timestamp for selected entries (default: now)"
     )]
     change_time: Option<String>,
 
@@ -167,11 +184,41 @@ struct Cli {
     text: Vec<String>,
 }
 
+/// The usage block jrnl's argparse prints ahead of parser errors
+/// (jrnl v4.6, captured from the reference implementation).
+const ARGPARSE_USAGE: &str = "\
+usage: jrnl [--debug] [--help] [--version] [--list] [--encrypt] [--decrypt]
+            [--import] [--template TEMPLATE] [-on DATE] [-today-in-history]
+            [-month DATE] [-day DATE] [-year DATE] [-from DATE] [-to DATE]
+            [-contains TEXT] [-and] [-starred] [-tagged] [-n [NUMBER]]
+            [-not [TAG/FLAG]] [--edit] [--delete] [--change-time [DATE]]
+            [--format TYPE] [--tags] [--short]
+            [--config-override CONFIG_KV_PAIR CONFIG_KV_PAIR]
+            [--config-file CONFIG_FILE_PATH]
+            [...]";
+
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     let cli = Cli::parse_from(preprocess_args(argv));
+    if cli.not_missing {
+        // jrnl's argparse reports this as a usage error (exit code 2).
+        eprintln!("{ARGPARSE_USAGE}");
+        eprintln!("jrnl: error: argument -not: expected 1 argument");
+        std::process::exit(2);
+    }
+    if let Some(value) = &cli.argparse_not_value_error {
+        eprintln!("{ARGPARSE_USAGE}");
+        eprintln!("jrnl: error: argument -n: invalid int value: '{value}'");
+        std::process::exit(2);
+    }
     if let Err(err) = run(cli) {
-        eprintln!("Error: {err:#}");
+        // An empty error message means the failure was already reported
+        // (jrnl prints its JrnlException messages as rich panels at the
+        // point of failure); just exit with jrnl's status code.
+        let msg = format!("{err:#}");
+        if !msg.trim().is_empty() {
+            eprintln!("Error: {msg}");
+        }
         std::process::exit(1);
     }
 }
@@ -202,47 +249,87 @@ fn preprocess_args(argv: Vec<String>) -> Vec<String> {
     ];
     let mut out = Vec::with_capacity(argv.len() + 2);
     let mut after_ddash = false;
-    for (i, arg) in argv.into_iter().enumerate() {
+    let argv: Vec<String> = argv.into_iter().collect();
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = &argv[i];
         if i == 0 || after_ddash {
-            out.push(arg);
+            out.push(arg.clone());
+            i += 1;
             continue;
         }
         if arg == "--" {
             after_ddash = true;
-            out.push(arg);
+            out.push(arg.clone());
+            i += 1;
             continue;
         }
-        if let Some((_, long)) = SINGLE_DASH.iter().find(|(short, _)| *short == arg) {
+        // jrnl's parse_not_arg handles the *pair* forms
+        // `-not -starred` / `-not -tagged`. The joined single token
+        // `-not-starred` is NOT one of them: jrnl's argparse reads it
+        // as `-n ot-starred` and errors out, which we reproduce with
+        // a sentinel (handled in main).
+        if arg == "-not-starred" || arg == "--not-starred" {
+            out.push("--argparse-not-value-error".to_string());
+            out.push("ot-starred".to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "-not-tagged" || arg == "--not-tagged" {
+            out.push("--argparse-not-value-error".to_string());
+            out.push("ot-tagged".to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "-not" || arg == "--not" {
+            match argv.get(i + 1).map(|s| s.as_str()) {
+                Some("-starred") | Some("--starred") => {
+                    out.push("--exclude-starred".to_string());
+                    i += 2;
+                    continue;
+                }
+                Some("-tagged") | Some("--tagged") => {
+                    out.push("--exclude-tagged".to_string());
+                    i += 2;
+                    continue;
+                }
+                Some(next) if !next.starts_with('-') => {
+                    out.push("--not".to_string());
+                    i += 1;
+                    continue;
+                }
+                // No usable value: jrnl errors out (handled in main).
+                _ => {
+                    out.push("--not-missing".to_string());
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if let Some((_, long)) = SINGLE_DASH.iter().find(|(short, _)| *short == arg.as_str()) {
             out.push(long.to_string());
+            i += 1;
             continue;
         }
         // `-123` -> `-n 123`
         if arg.len() > 1 && arg.starts_with('-') && arg[1..].chars().all(|c| c.is_ascii_digit()) {
             out.push("-n".to_string());
             out.push(arg[1..].to_string());
+            i += 1;
             continue;
         }
-        out.push(arg);
+        out.push(arg.clone());
+        i += 1;
     }
     out
 }
 
 fn run(cli: Cli) -> Result<()> {
     // Standalone commands that are out of scope for v1.
-    for (flag, on) in [
-        ("--import", cli.import),
-        ("--edit", cli.edit),
-        ("--delete", cli.delete),
-    ] {
+    for (flag, on) in [("--import", cli.import)] {
         if on {
             bail!("{flag} is not yet implemented in jrnl-rs v1");
         }
-    }
-    if cli.change_time.is_some() {
-        bail!("--change-time is not yet implemented in jrnl-rs v1");
-    }
-    if cli.template.is_some() {
-        bail!("--template is not yet implemented in jrnl-rs v1");
     }
 
     let mut config = Config::load(cli.config_file.as_deref())?;
@@ -284,102 +371,96 @@ fn run(cli: Cli) -> Result<()> {
     // mirroring get_journal_name in jrnl's config.py.
     let (journal_name, journal_prefix_given, mut text) = split_journal_name(&config, &cli.text);
 
-    // Piped stdin (with no CLI text and no search flags) is entry text,
-    // like jrnl. An empty pipe falls through to display mode.
+    // Piped stdin (with no CLI text and no search/action/display flags)
+    // is entry text, like jrnl's append mode. An empty pipe falls
+    // through to display mode. When an action flag is present, stdin
+    // stays free for the action prompts instead.
+    use std::io::IsTerminal;
+    let stdin_is_tty = std::io::stdin().is_terminal();
     // --encrypt/--decrypt never take entry text from stdin (jrnl treats
     // them as standalone commands; stdin stays free for password entry).
-    if text.is_empty() && !has_search_args(&cli) && !cli.encrypt && !cli.decrypt {
-        use std::io::IsTerminal;
-        if !std::io::stdin().is_terminal() {
+    if text.is_empty()
+        && !has_search_args(&cli)
+        && !has_action_args(&cli)
+        && !has_display_args(&cli)
+        && !cli.encrypt
+        && !cli.decrypt
+    {
+        if !stdin_is_tty {
             let mut buf = String::new();
             if std::io::stdin().read_to_string(&mut buf).is_ok() && !buf.trim().is_empty() {
                 text = vec![buf.trim().to_string()];
             }
         }
     }
-    let journal_cfg = config.journal(&journal_name).ok_or_else(|| {
-        anyhow!(
-            "journal '{journal_name}' not found in config. Configured journals: {}",
-            config.journal_names().join(", ")
-        )
-    })?;
+    let mut journal_cfg = config
+        .journal(&journal_name)
+        .ok_or_else(|| {
+            anyhow!(
+                "journal '{journal_name}' not found in config. Configured journals: {}",
+                config.journal_names().join(", ")
+            )
+        })?
+        .clone();
+    // jrnl applies --config-override before scoping the config to the
+    // journal, so a global display_format override lands here too.
+    if journal_cfg.display_format.is_none() {
+        journal_cfg.display_format = config.display_format.clone();
+    }
     if cli.debug {
         eprintln!("[debug] journal '{journal_name}': {}", journal_cfg.path.display());
     }
-
     if cli.encrypt {
-        return cmd_encrypt(&cli, &config, journal_cfg);
+        return cmd_encrypt(&cli, &config, &journal_cfg);
     }
     if cli.decrypt {
-        return cmd_decrypt(&cli, &config, journal_cfg);
+        return cmd_decrypt(&cli, &config, &journal_cfg);
     }
 
     let path = journal_cfg.path.clone();
-    let mut loaded = load_journal(&path, journal_cfg, &config)?;
+    let mut loaded = load_journal(&path, &journal_cfg, &config)?;
 
-    if wants_write(&cli, &text, &config) {
-        write_entry(&cli, &config, journal_cfg, &mut loaded, &path, &text)
-    } else if text.is_empty() && journal_prefix_given && !has_search_args(&cli) {
-        // `jrnl work:` with nothing else opens the editor in jrnl.
-        bail!(
-            "no entry text given; opening an editor is not yet implemented in jrnl-rs v1 \
-             (pass the entry text on the command line)"
-        );
-    } else {
-        display_entries(&cli, &config, &loaded.journal, &text)
+    // Mode selection, mirroring controller._is_append_mode: append
+    // unless a search, action, or display flag is present; `--edit`
+    // with text still appends (the text becomes an editor draft); text
+    // made up entirely of tags searches instead of writing.
+    let mut append =
+        !has_search_args(&cli) && !has_action_args(&cli) && !has_display_args(&cli);
+    if cli.edit && !text.is_empty() {
+        append = true;
     }
-}
-
-// ---------- mode selection (jrnl/controller.py) ----------
-
-fn has_search_args(cli: &Cli) -> bool {
-    cli.on_date.is_some()
-        || cli.today_in_history
-        || cli.month.is_some()
-        || cli.day.is_some()
-        || cli.year.is_some()
-        || cli.start_date.is_some()
-        || cli.end_date.is_some()
-        || !cli.contains.is_empty()
-        || cli.starred
-        || cli.tagged
-        || !cli.excluded.is_empty()
-        || cli.limit.is_some()
-        || cli.tags
-        || cli.short
-        || cli.format.is_some()
-}
-
-fn is_tag_token(token: &str, tagsymbols: &str) -> bool {
-    token
-        .chars()
-        .next()
-        .map(|c| tagsymbols.contains(c))
-        .unwrap_or(false)
-}
-
-/// jrnl writes unless a search/display flag is present or the text is
-/// made up entirely of tags. (Piped stdin has already been folded into
-/// `text` by the caller.)
-fn wants_write(cli: &Cli, text: &[String], config: &Config) -> bool {
-    if has_search_args(cli) || text.is_empty() {
-        return false;
+    if append
+        && !text.is_empty()
+        && text.iter().all(|t| is_tag_token(t, &config.tagsymbols))
+    {
+        append = false;
     }
-    !text.iter().all(|t| is_tag_token(t, &config.tagsymbols))
-}
 
-fn split_journal_name(config: &Config, text: &[String]) -> (String, bool, Vec<String>) {
-    if let Some(first) = text.first() {
-        let candidate = first.strip_suffix(':').unwrap_or(first);
-        if config.journal(candidate).is_some() {
-            return (candidate.to_string(), true, text[1..].to_vec());
+    if append {
+        let wants_editor = cli.template.is_some()
+            || journal_cfg.template.is_some()
+            || config.template.is_some()
+            || journal_prefix_given;
+        if text.is_empty() && wants_editor && !stdin_is_tty {
+            // jrnl's append mode loads the template before looking at
+            // stdin, so a missing template file errors first.
+            let _ = load_template(&cli, &config, &journal_cfg)?;
+            // It then reads piped stdin as the entry text before ever
+            // opening the editor; an empty pipe (non-empty input was
+            // folded into `text` above) is its NoTextReceived error.
+            print_boxed_msg(MSG_NO_TEXT_RECEIVED, None);
+            bail!("");
         }
+        if text.is_empty() && !wants_editor {
+            // Bare `jrnl` with nothing to write: jrnl would open the
+            // editor or stdin prompt here; jrnl-rs keeps its v1 display
+            // behaviour for this case.
+            return display_entries(&cli, &config, &journal_cfg, &loaded.journal, &text);
+        }
+        write_entry(&cli, &config, &journal_cfg, &mut loaded, &path, &text, &journal_name)
+    } else {
+        search_mode(&cli, &config, &journal_cfg, &mut loaded, &path, &text)
     }
-    (
-        crate::config::DEFAULT_JOURNAL_KEY.to_string(),
-        false,
-        text.to_vec(),
-    )
 }
 
 // ---------- encrypted journals (jrnl/encryption + Journal._decrypt/_encrypt) ----------
@@ -668,6 +749,58 @@ fn cmd_decrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Resul
     Ok(())
 }
 
+// ---------- mode selection (jrnl/controller.py) ----------
+
+fn has_search_args(cli: &Cli) -> bool {
+    cli.on_date.is_some()
+        || cli.today_in_history
+        || cli.month.is_some()
+        || cli.day.is_some()
+        || cli.year.is_some()
+        || cli.start_date.is_some()
+        || cli.end_date.is_some()
+        || !cli.contains.is_empty()
+        || cli.starred
+        || cli.tagged
+        || !cli.excluded.is_empty()
+        || cli.exclude_starred
+        || cli.exclude_tagged
+        || cli.limit.is_some()
+        || cli.strict
+}
+
+/// jrnl's `_has_action_args`: --change-time / --delete / --edit.
+fn has_action_args(cli: &Cli) -> bool {
+    cli.change_time.is_some() || cli.delete || cli.edit
+}
+
+/// jrnl's `_has_display_args`: --tags / --short / --format.
+fn has_display_args(cli: &Cli) -> bool {
+    cli.tags || cli.short || cli.format.is_some()
+}
+
+fn is_tag_token(token: &str, tagsymbols: &str) -> bool {
+    token
+        .chars()
+        .next()
+        .map(|c| tagsymbols.contains(c))
+        .unwrap_or(false)
+}
+
+fn split_journal_name(config: &Config, text: &[String]) -> (String, bool, Vec<String>) {
+    if let Some(first) = text.first() {
+        let candidate = first.strip_suffix(':').unwrap_or(first);
+        if config.journal(candidate).is_some() {
+            return (candidate.to_string(), true, text[1..].to_vec());
+        }
+    }
+    (
+        crate::config::DEFAULT_JOURNAL_KEY.to_string(),
+        false,
+        text.to_vec(),
+    )
+}
+
 // ---------- writing ----------
 
 fn write_entry(
@@ -677,22 +810,373 @@ fn write_entry(
     loaded: &mut LoadedJournal,
     path: &PathBuf,
     text: &[String],
+    journal_name: &str,
 ) -> Result<()> {
-    let _ = cli;
-    let raw = text.join(" ");
+    // jrnl's append_mode loads the template (if any) before deciding
+    // where the entry text comes from.
+    let template_text = load_template(cli, config, journal_cfg)?;
+
+    let raw = if !text.is_empty() {
+        let raw = text.join(" ");
+        if cli.edit {
+            // `jrnl some draft --edit`: the text prepopulates the editor.
+            write_in_editor(config, journal_cfg, &raw)?
+        } else {
+            raw
+        }
+    } else {
+        // No CLI text: compose in the editor (prepopulated with the
+        // template), or at the stdin prompt when no editor is set.
+        let initial = template_text.clone().unwrap_or_default();
+        write_in_editor(config, journal_cfg, &initial)?
+    };
+
+    if let Some(template) = &template_text {
+        if raw == *template {
+            print_boxed_msg(MSG_NO_CHANGES_TO_TEMPLATE, None);
+            bail!("");
+        }
+    }
     if raw.trim().is_empty() {
-        bail!(
-            "no entry text given; opening an editor is not yet implemented in jrnl-rs v1 \
-             (pass the entry text on the command line)"
-        );
+        print_boxed_msg(MSG_NO_TEXT_RECEIVED, None);
+        bail!("");
     }
 
+    // jrnl's Journal.new_entry turns literal "\n" sequences into
+    // newlines before parsing the entry.
+    let raw = raw.replace("\\n ", "\n").replace("\\n", "\n");
     let (date, body_text) = extract_date_prefix(&raw, config);
     // Entry::from_text performs jrnl's title/body split and starred
     // detection on the raw entry text.
     let entry = Entry::from_text(date, &body_text);
     loaded.journal.add(entry);
-    save_loaded(loaded, config, journal_cfg, path)
+    // jrnl's Entry.__str__ stamps entries with the config's timeformat,
+    // so saving re-stamps the whole file in that format. Encrypted
+    // journals are re-encrypted (jrnl v3) here.
+    save_loaded(loaded, config, journal_cfg, path)?;
+    if journal_name != crate::config::DEFAULT_JOURNAL_KEY {
+        print_boxed_msg(&format!("Entry added to {journal_name} journal"), None);
+    }
+    Ok(())
+}
+
+// ---------- templates (jrnl/editor.py) ----------
+
+/// The template jrnl would use for a new entry: `--template` wins over
+/// the journal's `template`, which wins over the global config value.
+fn effective_template_path(
+    cli: &Cli,
+    config: &Config,
+    journal_cfg: &JournalConfig,
+) -> Option<String> {
+    cli.template
+        .clone()
+        .or_else(|| journal_cfg.template.clone())
+        .or_else(|| config.template.clone())
+}
+
+/// Reads the effective template file, following jrnl's
+/// `read_template_file`: `$XDG_DATA_HOME/jrnl/templates/<path>` first,
+/// then the path itself (relative or absolute). jrnl's entry templates
+/// are plain text, inserted into the editor verbatim — jrnl performs
+/// no variable expansion on them (the Jinja-style sample.template in
+/// jrnl's tree belongs to the export-template format, not to entry
+/// templates).
+fn load_template(
+    cli: &Cli,
+    config: &Config,
+    journal_cfg: &JournalConfig,
+) -> Result<Option<String>> {
+    let Some(template_path) = effective_template_path(cli, config, journal_cfg) else {
+        return Ok(None);
+    };
+    let templates_dir = crate::config::data_home().join("jrnl").join("templates");
+    // jrnl creates the templates directory on lookup.
+    let _ = std::fs::create_dir_all(&templates_dir);
+    let in_dir = templates_dir.join(&template_path);
+    if in_dir.exists() {
+        return Ok(Some(std::fs::read_to_string(&in_dir).with_context(
+            || format!("failed to read template {}", in_dir.display()),
+        )?));
+    }
+    // jrnl's fallback is absolute_path(): expanded, then made absolute
+    // against the working directory.
+    let expanded = crate::config::expand_path(&template_path);
+    let actual = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join(expanded)
+    };
+    match std::fs::read_to_string(&actual) {
+        Ok(text) => Ok(Some(text)),
+        Err(_) => {
+            print_boxed_msg(
+                &format!(
+                    "Unable to find a template file {template_path}.\n\n\
+                     The following paths were checked:\n \
+                     * {}/{template_path}\n \
+                     * {}",
+                    templates_dir.display(),
+                    actual.display()
+                ),
+                Some("Error"),
+            );
+            bail!("");
+        }
+    }
+}
+
+// ---------- editor & stdin composition (jrnl/editor.py) ----------
+
+/// Marker error returned by [`get_text_from_editor`] when the editor
+/// produced no text at all. Callers translate it into the message
+/// jrnl uses in their context (NoTextReceived when writing, the
+/// "journal not deleted" warning when editing search results).
+const NO_TEXT_MARKER: &str = "\u{1}no-text-received";
+
+/// jrnl's `_write_in_editor`: use the configured editor when there is
+/// one, otherwise fall back to reading the entry from stdin.
+fn write_in_editor(config: &Config, journal_cfg: &JournalConfig, initial: &str) -> Result<String> {
+    let editor = config.editor_for(journal_cfg);
+    if !editor.is_empty() {
+        // The temp file suffix follows the *config* template (jrnl's
+        // get_text_from_editor looks at config["template"], not at
+        // the --template argument).
+        let cfg_template = journal_cfg
+            .template
+            .clone()
+            .or_else(|| config.template.clone());
+        match get_text_from_editor(&editor, initial, cfg_template.as_deref()) {
+            Ok(text) => Ok(text),
+            Err(e) if e.to_string() == NO_TEXT_MARKER => {
+                print_boxed_msg(MSG_NO_TEXT_RECEIVED, None);
+                bail!("");
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        get_text_from_stdin()
+    }
+}
+
+/// jrnl's `get_text_from_editor`: write `initial` to a temp file, run
+/// the editor on it, and return the edited contents. An empty result
+/// is jrnl's NoTextReceived error; a missing editor binary is its
+/// EditorMisconfigured error.
+fn get_text_from_editor(
+    editor: &str,
+    initial: &str,
+    config_template: Option<&str>,
+) -> Result<String> {
+    let suffix = match config_template {
+        Some(t) => format!(
+            "-{}",
+            std::path::Path::new(t)
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| t.to_string())
+        ),
+        None => ".jrnl".to_string(),
+    };
+    let unique = format!(
+        "{}{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmpfile = std::env::temp_dir().join(format!("jrnl{unique}{suffix}"));
+    std::fs::write(&tmpfile, initial)
+        .with_context(|| format!("failed to create temp file {}", tmpfile.display()))?;
+
+    let result = run_editor(editor, &tmpfile);
+    let raw = match result {
+        Ok(()) => std::fs::read_to_string(&tmpfile).unwrap_or_default(),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmpfile);
+            return Err(e);
+        }
+    };
+    let _ = std::fs::remove_file(&tmpfile);
+
+    if raw.is_empty() {
+        bail!("{NO_TEXT_MARKER}");
+    }
+    Ok(raw)
+}
+
+fn run_editor(editor: &str, tmpfile: &std::path::Path) -> Result<()> {
+    let args = split_args(editor);
+    if args.is_empty() {
+        bail!("editor command is empty");
+    }
+    // jrnl uses subprocess.call: the editor's exit status is ignored,
+    // but a missing binary raises EditorMisconfigured.
+    match std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .arg(tmpfile)
+        .status()
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            print_boxed_msg(
+                &format!(
+                    "No such file or directory: '{editor}'\n\n\
+                     Please check the 'editor' key in your config file for errors:\n\
+                    \x20   editor: '{editor}'"
+                ),
+                Some("Error"),
+            );
+            bail!("");
+        }
+        Err(e) => Err(e).with_context(|| format!("failed to run editor '{editor}'")),
+    }
+}
+
+/// POSIX shell-style splitting, mirroring jrnl's `split_args`
+/// (shlex.split on POSIX platforms).
+fn split_args(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut has_cur = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if has_cur {
+                    out.push(std::mem::take(&mut cur));
+                    has_cur = false;
+                }
+            }
+            '\\' => {
+                has_cur = true;
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            '\'' => {
+                has_cur = true;
+                for next in chars.by_ref() {
+                    if next == '\'' {
+                        break;
+                    }
+                    cur.push(next);
+                }
+            }
+            '"' => {
+                has_cur = true;
+                while let Some(next) = chars.next() {
+                    match next {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(esc) = chars.next() {
+                                cur.push(esc);
+                            }
+                        }
+                        other => cur.push(other),
+                    }
+                }
+            }
+            other => {
+                has_cur = true;
+                cur.push(other);
+            }
+        }
+    }
+    if has_cur {
+        out.push(cur);
+    }
+    out
+}
+
+/// jrnl's `get_text_from_stdin`: banner, then read stdin to EOF.
+fn get_text_from_stdin() -> Result<String> {
+    print_boxed_msg(
+        "Writing Entry\nTo finish writing, press Ctrl+d on a blank line.",
+        None,
+    );
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut buf)
+        .context("failed to read entry from stdin")?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+// ---------- jrnl message texts (jrnl/messages/MsgText.py) ----------
+
+const MSG_NO_TEXT_RECEIVED: &str = "No entry to save, because no text was received";
+const MSG_NO_CHANGES_TO_TEMPLATE: &str =
+    "No entry to save, because the template was not changed";
+const MSG_NO_EDITS_NOTHING_CHANGED: &str = "No edits to save, because nothing was changed";
+const MSG_NO_EDITS_JOURNAL_NOT_DELETED: &str = "No text received from editor. \
+    Were you trying to delete all the entries?\n\n\
+    This seems a bit drastic, so the operation was cancelled.\n\n\
+    To delete all entries, use the --delete option.";
+
+/// Prints a jrnl message the way jrnl's `print_msg` does on a
+/// non-color terminal: a rich Panel (HEAVY box, padding (0, 2),
+/// shrink-to-fit) on stderr, with the message text word-wrapped at
+/// the console width of 80 columns (74 usable). ERROR-style messages
+/// carry an "Error" title on the top border.
+fn print_boxed_msg(text: &str, title: Option<&str>) {
+    const CONSOLE_WIDTH: usize = 80;
+    let content_width = CONSOLE_WIDTH - 6; // borders (2) + padding (4)
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            lines.push(String::new());
+        } else {
+            lines.extend(wrap_line(raw_line, content_width));
+        }
+    }
+    let text_width = lines
+        .iter()
+        .map(|l| cell_len(&l.chars().collect::<Vec<_>>()) as usize)
+        .max()
+        .unwrap_or(0);
+    let inner = text_width + 4;
+    let top = match title {
+        Some(t) => {
+            // rich renders a left-aligned panel title as
+            // "┏━ {title} {fill}┓" filling the rest with heavy lines.
+            let used = 2 + cell_len(&t.chars().collect::<Vec<_>>()) as usize + 1;
+            format!("┏━ {t} {}┓", "━".repeat(inner.saturating_sub(used)))
+        }
+        None => format!("┏{}┓", "━".repeat(inner)),
+    };
+    eprintln!("{top}");
+    for line in &lines {
+        let w = cell_len(&line.chars().collect::<Vec<_>>()) as usize;
+        eprintln!("┃  {line}{}  ┃", " ".repeat(text_width - w));
+    }
+    eprintln!("┗{}┛", "━".repeat(inner));
+}
+
+/// jrnl's `yesno` prompt: the question and `[y/N]` (or `[Y/n]`) are
+/// printed to stderr as one prompt (rich-wrapped at 80 columns, no
+/// trailing newline), and a line is read from stdin. Only an exact
+/// "y"/"n" (case-insensitive) counts; anything else — including EOF —
+/// takes the default.
+fn prompt_yesno(question: &str, default_yes: bool) -> bool {
+    use std::io::Write;
+    let suffix = if default_yes { "[Y/n]" } else { "[y/N]" };
+    let prompt = format!("{question} {suffix} ");
+    let wrapped = wrap_text(&prompt, 80);
+    eprint!("{wrapped}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(_) => match line.trim().to_lowercase().as_str() {
+            "y" => true,
+            "n" => false,
+            _ => default_yes,
+        },
+        Err(_) => default_yes,
+    }
 }
 
 /// jrnl honours a leading `date: ` prefix in the first line
@@ -861,7 +1345,13 @@ fn entry_matches(entry: &Entry, f: &Filters, cli: &Cli, config: &Config) -> bool
     if cli.starred && !entry.starred {
         return false;
     }
+    if cli.exclude_starred && entry.starred {
+        return false;
+    }
     if cli.tagged && entry_tags.is_empty() {
+        return false;
+    }
+    if cli.exclude_tagged && !entry_tags.is_empty() {
         return false;
     }
     for t in &f.excluded_tags {
@@ -896,20 +1386,13 @@ fn entry_matches(entry: &Entry, f: &Filters, cli: &Cli, config: &Config) -> bool
     true
 }
 
-fn display_entries(cli: &Cli, config: &Config, journal: &Journal, text: &[String]) -> Result<()> {
-    let format = cli.format.as_deref().unwrap_or("");
-    let want_tags = cli.tags || format.eq_ignore_ascii_case("tags");
-    let want_short = cli.short || format.eq_ignore_ascii_case("short");
-    if !format.is_empty()
-        && !want_tags
-        && !want_short
-        && !format.eq_ignore_ascii_case("pretty")
-        && !format.eq_ignore_ascii_case("jrnl")
-        && !format.eq_ignore_ascii_case("text")
-    {
-        bail!("--format {format} is not yet implemented in jrnl-rs v1 (supported: pretty, short, tags)");
-    }
-
+fn display_entries(
+    cli: &Cli,
+    config: &Config,
+    journal_cfg: &JournalConfig,
+    journal: &Journal,
+    text: &[String],
+) -> Result<()> {
     let filters = build_filters(cli, config, text)?;
     let mut entries: Vec<&Entry> = journal
         .entries
@@ -922,14 +1405,43 @@ fn display_entries(cli: &Cli, config: &Config, journal: &Journal, text: &[String
             entries = entries.split_off(entries.len() - n);
         }
     }
+    render_entry_list(cli, config, journal_cfg, &entries)
+}
 
-    // jrnl's controller prints nothing at all when no entries match.
+/// Renders a prepared entry list the way jrnl's
+/// `_display_search_results` does (tags exporter, short or pretty
+/// pprint). An empty list prints nothing at all.
+fn render_entry_list(
+    cli: &Cli,
+    config: &Config,
+    journal_cfg: &JournalConfig,
+    entries: &[&Entry],
+) -> Result<()> {
+    // jrnl: args.export falls back to the (journal-scoped) config's
+    // display_format when --format was not given.
+    let format = cli
+        .format
+        .as_deref()
+        .filter(|f| !f.is_empty())
+        .or(journal_cfg.display_format.as_deref())
+        .unwrap_or("");
+    let want_tags = cli.tags || format.eq_ignore_ascii_case("tags");
+    let want_short = cli.short || format.eq_ignore_ascii_case("short");
+    if !format.is_empty()
+        && !want_tags
+        && !want_short
+        && !format.eq_ignore_ascii_case("pretty")
+        && !format.eq_ignore_ascii_case("jrnl")
+        && !format.eq_ignore_ascii_case("text")
+    {
+        bail!("--format {format} is not yet implemented in jrnl-rs v1 (supported: pretty, short, tags)");
+    }
     if entries.is_empty() {
         return Ok(());
     }
 
     if want_tags {
-        print_tags(&entries, config);
+        print_tags(entries, config);
         return Ok(());
     }
 
@@ -1021,6 +1533,336 @@ fn pprint_entry(entry: &Entry, config: &Config, short: bool) -> String {
     } else {
         format!("{title_part}\n")
     }
+}
+
+// ---------- search mode: actions and display (jrnl/controller.py) ----------
+
+/// Accumulated change counters, mirroring jrnl's journal counters
+/// behind `get_change_counts`.
+#[derive(Default)]
+struct ChangeCounts {
+    added: usize,
+    deleted: usize,
+    modified: usize,
+}
+
+/// jrnl's Entry.__eq__: title compared stripped, body compared
+/// right-stripped, plus date and starred.
+fn entry_eq_jrnl(a: &Entry, b: &Entry) -> bool {
+    a.title.trim() == b.title.trim()
+        && a.body.trim_end() == b.body.trim_end()
+        && a.date == b.date
+        && a.starred == b.starred
+}
+
+fn search_mode(
+    cli: &Cli,
+    config: &Config,
+    journal_cfg: &JournalConfig,
+    loaded: &mut LoadedJournal,
+    path: &PathBuf,
+    text: &[String],
+) -> Result<()> {
+    let filters = build_filters(cli, config, text)?;
+    let mut indices = filtered_indices(&loaded.journal, &filters, cli, config);
+    if let Some(n) = cli.limit {
+        if indices.len() > n {
+            indices = indices.split_off(indices.len() - n);
+        }
+    }
+    let found = indices.len();
+
+    // jrnl prints the found count (or the appropriate "nothing"
+    // message) before any action or display.
+    print_found_count(cli, found);
+
+    if !has_action_args(cli) {
+        if found == 0 {
+            return Ok(());
+        }
+        return display_entries(cli, config, journal_cfg, &loaded.journal, text);
+    }
+
+    let mut counts = ChangeCounts::default();
+
+    // The entry list jrnl would display afterwards: its journal object
+    // holds the *filtered* entries, but the delete action restores the
+    // unfiltered list before removing the chosen entries, the edit
+    // action replaces it with the merged result, and change-time only
+    // restores it when something was actually changed.
+    let mut display_state: Vec<Entry> =
+        indices.iter().map(|&i| loaded.journal.entries[i].clone()).collect();
+
+    if cli.change_time.is_some() {
+        let changed = action_change_time(cli, config, journal_cfg, loaded, path, &indices, &mut counts)?;
+        if changed {
+            display_state = loaded.journal.entries.clone();
+        }
+        // Later actions see the journal as it now stands.
+        indices = filtered_indices(&loaded.journal, &filters, cli, config);
+        if let Some(n) = cli.limit {
+            if indices.len() > n {
+                indices = indices.split_off(indices.len() - n);
+            }
+        }
+    }
+    if cli.delete {
+        action_delete(config, journal_cfg, loaded, path, &indices, &mut counts)?;
+        display_state = loaded.journal.entries.clone();
+        indices = filtered_indices(&loaded.journal, &filters, cli, config);
+        if let Some(n) = cli.limit {
+            if indices.len() > n {
+                indices = indices.split_off(indices.len() - n);
+            }
+        }
+    }
+    if cli.edit {
+        action_edit(cli, config, journal_cfg, loaded, path, &indices, &mut counts)?;
+        display_state = loaded.journal.entries.clone();
+    }
+
+    // jrnl prints the changed counts only when the search found
+    // something; otherwise it falls back to displaying the results.
+    if found > 0 {
+        print_changed_counts(&counts);
+    } else {
+        let mut refs: Vec<&Entry> = display_state.iter().collect();
+        refs.sort_by_key(|e| e.date);
+        render_entry_list(cli, config, journal_cfg, &refs)?;
+    }
+    Ok(())
+}
+
+/// Indices of the entries matching the current filters, in journal
+/// order (jrnl keeps search results in journal order).
+fn filtered_indices(
+    journal: &Journal,
+    filters: &Filters,
+    cli: &Cli,
+    config: &Config,
+) -> Vec<usize> {
+    journal
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| entry_matches(e, filters, cli, config))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// jrnl's `_print_entries_found_count`.
+fn print_found_count(cli: &Cli, found: usize) {
+    if found == 0 {
+        if cli.edit || cli.change_time.is_some() {
+            print_boxed_msg(
+                "No entries to modify, because the search returned no results",
+                None,
+            );
+        } else if cli.delete {
+            print_boxed_msg(
+                "No entries to delete, because the search returned no results",
+                None,
+            );
+        } else {
+            print_boxed_msg("no entries found", None);
+        }
+        return;
+    }
+    if cli.limit == Some(found) {
+        return;
+    }
+    let msg = if found == 1 {
+        "1 entry found".to_string()
+    } else {
+        format!("{found} entries found")
+    };
+    print_boxed_msg(&msg, None);
+}
+
+/// jrnl's `_print_changed_counts`: one panel with a line per nonzero
+/// counter, or the "nothing was changed" line when all are zero.
+fn print_changed_counts(counts: &ChangeCounts) {
+    let mut lines: Vec<String> = Vec::new();
+    if counts.added > 0 {
+        lines.push(format!(
+            "{} {} added",
+            counts.added,
+            if counts.added == 1 { "entry" } else { "entries" }
+        ));
+    }
+    if counts.deleted > 0 {
+        lines.push(format!(
+            "{} {} deleted",
+            counts.deleted,
+            if counts.deleted == 1 { "entry" } else { "entries" }
+        ));
+    }
+    if counts.modified > 0 {
+        lines.push(format!(
+            "{} {} modified",
+            counts.modified,
+            if counts.modified == 1 { "entry" } else { "entries" }
+        ));
+    }
+    if lines.is_empty() {
+        lines.push(MSG_NO_EDITS_NOTHING_CHANGED.to_string());
+    }
+    print_boxed_msg(&lines.join("\n"), None);
+}
+
+/// jrnl's `prompt_action_entries` for one action verb: ask about each
+/// selected entry in turn and return the indices confirmed with "y".
+fn prompt_action_indices(
+    journal: &Journal,
+    indices: &[usize],
+    config: &Config,
+    verb_question: &dyn Fn(&str) -> String,
+) -> Vec<usize> {
+    let mut chosen = Vec::new();
+    for &i in indices {
+        let short = pprint_entry(&journal.entries[i], config, true);
+        if prompt_yesno(&verb_question(&short), false) {
+            chosen.push(i);
+        }
+    }
+    chosen
+}
+
+fn action_change_time(
+    cli: &Cli,
+    config: &Config,
+    journal_cfg: &JournalConfig,
+    loaded: &mut LoadedJournal,
+    path: &PathBuf,
+    indices: &[usize],
+    counts: &mut ChangeCounts,
+) -> Result<bool> {
+    let chosen = prompt_action_indices(&loaded.journal, indices, config, &|short| {
+        format!("Change time for '{short}'?")
+    });
+    if chosen.is_empty() {
+        return Ok(false);
+    }
+    let now = Local::now().naive_local();
+    let date_str = cli.change_time.as_deref().unwrap_or("now");
+    // jrnl parses the target date with time.parse and no default
+    // hour/minute, so a bare date means midnight.
+    let date = parse_datetime_loose(date_str, 0, 0, now)
+        .ok_or_else(|| anyhow!("could not parse date: {date_str}"))?;
+    for &i in &chosen {
+        loaded.journal.entries[i].date = date;
+    }
+    counts.modified += chosen.len();
+    save_loaded(loaded, config, journal_cfg, path)?;
+    Ok(true)
+}
+
+fn action_delete(
+    config: &Config,
+    journal_cfg: &JournalConfig,
+    loaded: &mut LoadedJournal,
+    path: &PathBuf,
+    indices: &[usize],
+    counts: &mut ChangeCounts,
+) -> Result<()> {
+    let chosen = prompt_action_indices(&loaded.journal, indices, config, &|short| {
+        format!("Delete entry '{short}'?")
+    });
+    if chosen.is_empty() {
+        return Ok(());
+    }
+    let mut chosen_sorted = chosen.clone();
+    chosen_sorted.sort_unstable_by(|a, b| b.cmp(a));
+    for i in chosen_sorted {
+        loaded.journal.entries.remove(i);
+    }
+    counts.deleted += chosen.len();
+    save_loaded(loaded, config, journal_cfg, path)?;
+    Ok(())
+}
+
+fn action_edit(
+    cli: &Cli,
+    config: &Config,
+    journal_cfg: &JournalConfig,
+    loaded: &mut LoadedJournal,
+    path: &PathBuf,
+    indices: &[usize],
+    counts: &mut ChangeCounts,
+) -> Result<()> {
+    let _ = cli;
+    let editor = config.editor_for(journal_cfg);
+    if editor.is_empty() {
+        // jrnl's message names get_config_path(): the default config
+        // location, regardless of any --config-file override.
+        let config_path = crate::config::default_config_path();
+        print_boxed_msg(
+            &format!(
+                "There is no editor configured\n\n\
+                 To use the --edit option, please specify an editor your config file:\n\
+                \x20   {}\n\n\
+                 For examples of how to configure an external editor, see:\n\
+                \x20   https://jrnl.sh/en/stable/external-editors/",
+                config_path.display()
+            ),
+            Some("Error"),
+        );
+        bail!("");
+    }
+
+    // Entries not selected stay untouched (jrnl's _other_entries).
+    let selected: Vec<Entry> = indices.iter().map(|&i| loaded.journal.entries[i].clone()).collect();
+    let mut others: Vec<Entry> = loaded
+        .journal
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !indices.contains(i))
+        .map(|(_, e)| e.clone())
+        .collect();
+
+    let editable = Journal {
+        entries: selected.clone(),
+    }
+    .to_text_with_format(&config.timeformat);
+
+    let cfg_template = journal_cfg
+        .template
+        .clone()
+        .or_else(|| config.template.clone());
+    let edited = match get_text_from_editor(&editor, &editable, cfg_template.as_deref()) {
+        Ok(text) => text,
+        Err(e) if e.to_string() == NO_TEXT_MARKER => {
+            // jrnl converts an empty editor result here into the
+            // "journal not deleted" warning instead of NoTextReceived,
+            // and leaves the journal untouched.
+            print_boxed_msg(MSG_NO_EDITS_JOURNAL_NOT_DELETED, None);
+            bail!("");
+        }
+        Err(e) => return Err(e),
+    };
+
+    let parsed = Journal::parse(&edited);
+    // Change counting, jrnl's parse_editable_str: entries that don't
+    // match a pre-edit entry count as modified; a length difference
+    // counts as added or deleted (net, as jrnl does).
+    counts.modified += parsed
+        .entries
+        .iter()
+        .filter(|e| !selected.iter().any(|old| entry_eq_jrnl(e, old)))
+        .count();
+    if parsed.entries.len() > selected.len() {
+        counts.added += parsed.entries.len() - selected.len();
+    } else {
+        counts.deleted += selected.len() - parsed.entries.len();
+    }
+
+    let mut merged = parsed.entries;
+    merged.append(&mut others);
+    loaded.journal.entries = merged;
+    loaded.journal.sort();
+    save_loaded(loaded, config, journal_cfg, path)?;
+    Ok(())
 }
 
 // ---------- rich-style word wrapping (jrnl's wrap_with_ansi_colors) ----------
@@ -1325,6 +2167,32 @@ fn json_escape(s: &str) -> String {
 
 // ---------- config overrides ----------
 
+/// Interprets an override value the way jrnl does: the pair is
+/// loaded as YAML (`key: value`), so `false` is a bool, `23` an int,
+/// `''` an empty string, and anything else a string.
+enum OverrideValue {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+}
+
+fn parse_override_value(raw: &str) -> OverrideValue {
+    if let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(raw) {
+        match v {
+            serde_yaml::Value::Bool(b) => return OverrideValue::Bool(b),
+            serde_yaml::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    return OverrideValue::Int(i);
+                }
+            }
+            serde_yaml::Value::String(s) => return OverrideValue::Str(s),
+            serde_yaml::Value::Null => return OverrideValue::Str(String::new()),
+            _ => {}
+        }
+    }
+    OverrideValue::Str(raw.to_string())
+}
+
 fn apply_config_overrides(config: &mut Config, pairs: &[String]) {
     // clap collects KEY VALUE pairs flattened; jrnl supports dotted keys.
     for pair in pairs.chunks(2) {
@@ -1332,28 +2200,53 @@ fn apply_config_overrides(config: &mut Config, pairs: &[String]) {
             break;
         }
         let (key, value) = (&pair[0], &pair[1]);
+        let parsed = parse_override_value(value);
+        let as_str = match &parsed {
+            OverrideValue::Str(s) => s.clone(),
+            OverrideValue::Bool(b) => b.to_string(),
+            OverrideValue::Int(i) => i.to_string(),
+        };
+        let as_bool = match &parsed {
+            OverrideValue::Bool(b) => Some(*b),
+            _ => as_str.parse().ok(),
+        };
+        let as_usize = match &parsed {
+            OverrideValue::Int(i) => Some(*i as usize),
+            _ => as_str.parse().ok(),
+        };
         match key.as_str() {
-            "editor" => config.editor = value.clone(),
-            "timeformat" => config.timeformat = value.clone(),
-            "tagsymbols" => config.tagsymbols = value.clone(),
-            "indent_character" => config.indent_character = value.clone(),
+            "editor" => config.editor = as_str,
+            "timeformat" => config.timeformat = as_str,
+            "tagsymbols" => config.tagsymbols = as_str,
+            "indent_character" => config.indent_character = as_str,
+            "template" => {
+                config.template = if as_str.is_empty() || as_str == "false" {
+                    None
+                } else {
+                    Some(as_str)
+                };
+            }
+            "display_format" => config.display_format = Some(as_str),
             "linewrap" => {
-                if let Ok(n) = value.parse() {
+                // jrnl also accepts `false` (no wrapping) here.
+                if matches!(&parsed, OverrideValue::Bool(false)) {
+                    config.linewrap = 0;
+                } else if let Some(n) = as_usize {
                     config.linewrap = n;
                 }
             }
             "default_hour" => {
-                if let Ok(n) = value.parse() {
-                    config.default_hour = n;
+                if let Some(n) = as_usize {
+                    config.default_hour = n as u32;
                 }
             }
             "default_minute" => {
-                if let Ok(n) = value.parse() {
-                    config.default_minute = n;
+                if let Some(n) = as_usize {
+                    config.default_minute = n as u32;
                 }
             }
             "highlight" => {
-                if let Ok(b) = value.parse() {
+                if let Some(b) = as_bool {
                     config.highlight = b;
                 }
             }
@@ -1361,33 +2254,65 @@ fn apply_config_overrides(config: &mut Config, pairs: &[String]) {
                 if value == "jrnlv1" {
                     config.encrypt = true;
                     config.encrypt_jrnlv1 = true;
-                } else if let Ok(b) = value.parse() {
+                } else if let Some(b) = as_bool {
                     config.encrypt = b;
                     config.encrypt_jrnlv1 = false;
                 }
             }
+            "colors.body" => config.colors.body = as_str,
+            "colors.date" => config.colors.date = as_str,
+            "colors.tags" => config.colors.tags = as_str,
+            "colors.title" => config.colors.title = as_str,
             _ => {
-                // Dotted journal overrides: journals.<name>.journal / .encrypt
+                // Dotted journal overrides. `journals.<name>` with no
+                // further field sets that journal's path (creating the
+                // journal if needed), as a string journal definition
+                // does in the config file; `journals.<name>.<field>`
+                // overrides one scoped key for that journal.
                 if let Some(rest) = key.strip_prefix("journals.") {
-                    if let Some((name, field)) = rest.split_once('.') {
-                        if let Some(j) = config.journals.iter_mut().find(|j| j.name == name) {
-                            match field {
-                                "journal" => {
-                                    j.path = crate::config::expand_path(value);
-                                }
-                                "encrypt" => {
-                                    if value == "jrnlv1" {
-                                        j.encrypt = true;
-                                        j.encrypt_jrnlv1 = true;
-                                    } else if let Ok(b) = value.parse() {
-                                        j.encrypt = b;
-                                        j.encrypt_jrnlv1 = false;
-                                    }
-                                }
-                                "editor" => j.editor = Some(value.clone()),
-                                _ => {}
+                    let (name, field) = match rest.split_once('.') {
+                        Some((n, f)) => (n, Some(f)),
+                        None => (rest, None),
+                    };
+                    let idx = match config.journals.iter().position(|j| j.name == name) {
+                        Some(i) => i,
+                        None => {
+                            config.journals.push(JournalConfig {
+                                name: name.to_string(),
+                                path: crate::config::expand_path(&as_str),
+                                encrypt: false,
+                                encrypt_jrnlv1: false,
+                                editor: None,
+                                template: None,
+                                display_format: None,
+                            });
+                            config.journals.len() - 1
+                        }
+                    };
+                    let j = &mut config.journals[idx];
+                    match field {
+                        None | Some("journal") => {
+                            j.path = crate::config::expand_path(&as_str);
+                        }
+                        Some("encrypt") => {
+                            if value == "jrnlv1" {
+                                j.encrypt = true;
+                                j.encrypt_jrnlv1 = true;
+                            } else if let Some(b) = as_bool {
+                                j.encrypt = b;
+                                j.encrypt_jrnlv1 = false;
                             }
                         }
+                        Some("editor") => j.editor = Some(as_str),
+                        Some("template") => {
+                            j.template = if as_str.is_empty() || as_str == "false" {
+                                None
+                            } else {
+                                Some(as_str)
+                            };
+                        }
+                        Some("display_format") => j.display_format = Some(as_str),
+                        _ => {}
                     }
                 }
             }
@@ -1530,6 +2455,82 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(preprocess_args(argv), vec!["jrnl", "--", "-on"]);
+    }
+
+    #[test]
+    fn preprocess_not_starred_forms() {
+        // jrnl's parse_not_arg: the pair form `-not -starred` becomes
+        // an exclude-starred condition.
+        let argv: Vec<String> = ["jrnl", "-not", "-starred"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(preprocess_args(argv), vec!["jrnl", "--exclude-starred"]);
+        let argv: Vec<String> = ["jrnl", "-not", "-tagged"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(preprocess_args(argv), vec!["jrnl", "--exclude-tagged"]);
+        // The joined single token `-not-tagged` is read by jrnl's
+        // argparse as `-n ot-tagged` and rejected (sentinel + value).
+        let argv: Vec<String> = ["jrnl", "-not-tagged"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            preprocess_args(argv),
+            vec!["jrnl", "--argparse-not-value-error", "ot-tagged"]
+        );
+        // A plain `-not @tag` keeps its value.
+        let argv: Vec<String> = ["jrnl", "-not", "@tag"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(preprocess_args(argv), vec!["jrnl", "--not", "@tag"]);
+        // A bare `-not` is marked as a parser error.
+        let argv: Vec<String> = ["jrnl", "-not"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(preprocess_args(argv), vec!["jrnl", "--not-missing"]);
+    }
+
+    #[test]
+    fn split_args_like_shlex() {
+        assert_eq!(split_args("vim"), vec!["vim"]);
+        assert_eq!(split_args("code --wait"), vec!["code", "--wait"]);
+        assert_eq!(
+            split_args("emacsclient -c -a ''"),
+            vec!["emacsclient", "-c", "-a", ""]
+        );
+        assert_eq!(split_args("my\\ editor -x"), vec!["my editor", "-x"]);
+    }
+
+    #[test]
+    fn override_values_parse_as_yaml() {
+        assert!(matches!(
+            parse_override_value("false"),
+            OverrideValue::Bool(false)
+        ));
+        assert!(matches!(parse_override_value("23"), OverrideValue::Int(23)));
+        match parse_override_value("''") {
+            OverrideValue::Str(s) => assert_eq!(s, ""),
+            _ => panic!("expected empty string"),
+        }
+        match parse_override_value("nano") {
+            OverrideValue::Str(s) => assert_eq!(s, "nano"),
+            _ => panic!("expected string"),
+        }
+    }
+
+    #[test]
+    fn boxed_msg_renders_heavy_panel() {
+        // Rendering is exercised via print in real runs; here we only
+        // check the wrap width logic used for prompts: the second
+        // entry's delete prompt from jrnl's test journal wraps at 80.
+        let prompt = "Delete entry '2020-08-31 14:32 A second entry in what I hope to be a long series.'? [y/N] ";
+        let wrapped = wrap_text(prompt, 80);
+        assert_eq!(
+            wrapped,
+            "Delete entry '2020-08-31 14:32 A second entry in what I hope to be a long \nseries.'? [y/N] "
+        );
     }
 
     #[test]

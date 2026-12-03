@@ -248,13 +248,16 @@ fn sentence_end(text: &str) -> Option<usize> {
 /// `split_title`: the first newline wins; otherwise the first sentence
 /// terminator; otherwise the whole text is the title and the body is empty.
 pub fn split_title(text: &str) -> (String, String) {
-    // jrnl searches for the first newline in the left-stripped text.
+    // jrnl searches for the first newline in the left-stripped text,
+    // but then slices the *original* text at that offset (an offset
+    // quirk in jrnl that shifts the split when the text starts with
+    // whitespace; reproduced faithfully).
     let lstripped = text.trim_start();
     if let Some(nl) = lstripped.find('\n') {
-        return (
-            lstripped[..nl].trim().to_string(),
-            lstripped[nl + 1..].trim().to_string(),
-        );
+        let end = lstripped[..=nl].chars().count();
+        let title: String = text.chars().take(end).collect();
+        let body: String = text.chars().skip(end).collect();
+        return (title.trim().to_string(), body.trim().to_string());
     }
     if let Some(end) = sentence_end(text) {
         return (
@@ -262,7 +265,8 @@ pub fn split_title(text: &str) -> (String, String) {
             text[end..].trim().to_string(),
         );
     }
-    (text.trim().to_string(), String::new())
+    // No separator at all: jrnl returns the text unstripped.
+    (text.to_string(), String::new())
 }
 
 #[cfg(test)]
@@ -302,6 +306,15 @@ mod tests {
     fn split_title_no_separator() {
         let (title, body) = split_title("Just a title");
         assert_eq!(title, "Just a title");
+        assert_eq!(body, "");
+    }
+
+    #[test]
+    fn split_title_no_separator_keeps_whitespace() {
+        // jrnl returns the raw text as the title when no separator
+        // exists (e.g. an editor draft of " plus editor addition").
+        let (title, body) = split_title(" plus editor addition");
+        assert_eq!(title, " plus editor addition");
         assert_eq!(body, "");
     }
 

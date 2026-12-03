@@ -293,7 +293,7 @@ fn parse_journals(value: &Value, config: &Config) -> Result<Vec<JournalConfig>> 
                 encrypt_jrnlv1: config.encrypt_jrnlv1,
                 editor: None,
                 template: None,
-                display_format: None,
+                display_format: config.display_format.clone(),
             },
             // journals: { work: { journal: ~/work.txt, encrypt: true } }
             Value::Mapping(m) => {
