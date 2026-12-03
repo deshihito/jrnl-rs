@@ -57,6 +57,9 @@ pub struct JournalConfig {
     pub name: String,
     pub path: PathBuf,
     pub encrypt: bool,
+    /// True when the effective `encrypt` value is the string `"jrnlv1"`,
+    /// jrnl's hint that the on-disk file is in the legacy v1 format.
+    pub encrypt_jrnlv1: bool,
     pub editor: Option<String>,
     pub template: Option<String>,
     pub display_format: Option<String>,
@@ -68,6 +71,8 @@ pub struct Config {
     pub journals: Vec<JournalConfig>,
     pub editor: String,
     pub encrypt: bool,
+    /// True when the global `encrypt` value is the string `"jrnlv1"`.
+    pub encrypt_jrnlv1: bool,
     pub template: Option<String>,
     pub default_hour: u32,
     pub default_minute: u32,
@@ -97,12 +102,14 @@ impl Default for Config {
                 name: DEFAULT_JOURNAL_KEY.to_string(),
                 path: default_journal_path(),
                 encrypt: false,
+                encrypt_jrnlv1: false,
                 editor: None,
                 template: None,
                 display_format: None,
             }],
             editor,
             encrypt: false,
+            encrypt_jrnlv1: false,
             template: None,
             default_hour: 9,
             default_minute: 0,
@@ -176,8 +183,10 @@ impl Config {
         if let Some(s) = get(root, "editor").and_then(value_to_string) {
             config.editor = s;
         }
-        if let Some(b) = get(root, "encrypt").and_then(value_to_bool) {
+        if let Some(v) = get(root, "encrypt") {
+            let (b, hint) = parse_encrypt_value(v, config.encrypt, config.encrypt_jrnlv1);
             config.encrypt = b;
+            config.encrypt_jrnlv1 = hint;
         }
         if let Some(v) = get(root, "template") {
             config.template = match v {
@@ -281,6 +290,7 @@ fn parse_journals(value: &Value, config: &Config) -> Result<Vec<JournalConfig>> 
                 name: name.clone(),
                 path: expand_path(path),
                 encrypt: config.encrypt,
+                encrypt_jrnlv1: config.encrypt_jrnlv1,
                 editor: None,
                 template: None,
                 display_format: None,
@@ -290,12 +300,15 @@ fn parse_journals(value: &Value, config: &Config) -> Result<Vec<JournalConfig>> 
                 let raw_path = get(m, "journal")
                     .and_then(value_to_string)
                     .with_context(|| format!("journal '{name}' has no 'journal' path"))?;
+                let (encrypt, encrypt_jrnlv1) = match get(m, "encrypt") {
+                    Some(v) => parse_encrypt_value(v, config.encrypt, config.encrypt_jrnlv1),
+                    None => (config.encrypt, config.encrypt_jrnlv1),
+                };
                 JournalConfig {
                     name: name.clone(),
                     path: expand_path(&raw_path),
-                    encrypt: get(m, "encrypt")
-                        .and_then(value_to_bool)
-                        .unwrap_or(config.encrypt),
+                    encrypt,
+                    encrypt_jrnlv1,
                     editor: get(m, "editor").and_then(value_to_string),
                     template: match get(m, "template") {
                         Some(Value::Bool(false)) | None => config.template.clone(),
@@ -314,6 +327,122 @@ fn parse_journals(value: &Value, config: &Config) -> Result<Vec<JournalConfig>> 
         bail!("'journals' section is empty");
     }
     Ok(journals)
+}
+
+/// Interprets an `encrypt` config value: a boolean, or the string
+/// `"jrnlv1"` (jrnl's legacy-format hint, which is truthy). Returns
+/// `(encrypt, jrnlv1_hint)`, falling back to the given defaults when the
+/// value can't be interpreted.
+fn parse_encrypt_value(v: &Value, default: bool, default_hint: bool) -> (bool, bool) {
+    if let Value::String(s) = v {
+        if s == "jrnlv1" {
+            return (true, true);
+        }
+    }
+    match value_to_bool(v) {
+        Some(b) => (b, false),
+        None => (default, default_hint),
+    }
+}
+
+// ---------- config persistence (jrnl's update_config + save_config) ----------
+
+/// How [`persist_encrypt`] chooses where to write the `encrypt` key,
+/// mirroring jrnl's two update paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptPersistMode {
+    /// `update_config(..., force_local=True)`: the key lands on the
+    /// journal itself; a plain-string journal entry is converted to a
+    /// mapping first. Used by --encrypt / --decrypt.
+    ForceLocal,
+    /// `apply_config_updates_in_place`: the key is updated at whichever
+    /// level it already lives (journal-level if present there, else
+    /// top-level). Used when a legacy journal is upgraded to v3.
+    InPlace,
+}
+
+/// Writes the `encrypt` setting for one journal back to the config
+/// file (`source_path`, or jrnl's default config path when the config
+/// came from built-in defaults), like jrnl's `save_config`.
+///
+/// Note: unlike jrnl (ruamel.yaml round-trip), this rewrites the file
+/// through serde_yaml, so comments and key order are not preserved.
+pub fn persist_encrypt(
+    source_path: Option<&std::path::Path>,
+    journal_name: &str,
+    value: bool,
+    mode: EncryptPersistMode,
+) -> Result<()> {
+    let target = source_path
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(default_config_path);
+
+    let mut root: serde_yaml::Mapping = if target.exists() {
+        let text = std::fs::read_to_string(&target)
+            .with_context(|| format!("failed to read config file {}", target.display()))?;
+        if text.trim().is_empty() {
+            serde_yaml::Mapping::new()
+        } else {
+            match serde_yaml::from_str::<Value>(&text)
+                .with_context(|| format!("failed to parse config file {}", target.display()))?
+            {
+                Value::Mapping(m) => m,
+                Value::Null => serde_yaml::Mapping::new(),
+                _ => bail!("config root must be a mapping"),
+            }
+        }
+    } else {
+        serde_yaml::Mapping::new()
+    };
+
+    let encrypt_key = Value::String("encrypt".to_string());
+    let encrypt_val = Value::Bool(value);
+    let journals_key = Value::String("journals".to_string());
+    let name_key = Value::String(journal_name.to_string());
+
+    let mut set_top_level = false;
+    match root.get_mut(&journals_key) {
+        Some(Value::Mapping(journals)) => match journals.get_mut(&name_key) {
+            Some(Value::Mapping(jm)) => {
+                let local = match mode {
+                    EncryptPersistMode::ForceLocal => true,
+                    EncryptPersistMode::InPlace => jm.contains_key(&encrypt_key),
+                };
+                if local {
+                    jm.insert(encrypt_key.clone(), encrypt_val.clone());
+                } else {
+                    set_top_level = true;
+                }
+            }
+            Some(slot @ Value::String(_)) => {
+                if mode == EncryptPersistMode::ForceLocal {
+                    let path = slot.clone();
+                    let mut jm = serde_yaml::Mapping::new();
+                    jm.insert(Value::String("journal".to_string()), path);
+                    jm.insert(encrypt_key.clone(), encrypt_val.clone());
+                    *slot = Value::Mapping(jm);
+                } else {
+                    set_top_level = true;
+                }
+            }
+            _ => set_top_level = true,
+        },
+        _ => set_top_level = true,
+    }
+    if set_top_level {
+        root.insert(encrypt_key, encrypt_val);
+    }
+
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+    }
+    let text = serde_yaml::to_string(&Value::Mapping(root)).context("failed to serialize config")?;
+    std::fs::write(&target, text)
+        .with_context(|| format!("failed to write config file {}", target.display()))?;
+    Ok(())
 }
 
 // ---------- path helpers (jrnl/path.py equivalents) ----------
