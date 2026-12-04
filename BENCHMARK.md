@@ -7,32 +7,33 @@ Comparison between jrnl v4.6 (Python, installed with pip) and jrnl-rs
 
 - Journal: 1,000 entries generated in jrnl plain-text format, spanning
   about 3 years, 8 tags in rotation, Japanese text bodies.
-- Each case: 3 warmup runs, then 30 measured runs. Reported values are
-  medians of wall-clock time per invocation.
+- Each case: 3 warmup runs, then 30 measured runs. The Python and Rust
+  invocations were interleaved (alternating within each case) so that
+  machine drift affects both equally. Reported values are medians of
+  wall-clock time per invocation.
 - Memory: peak RSS of the child process (`resource` module, `ru_maxrss`),
   median of 5 runs.
 - Environment: Linux (x86_64), Python 3.12.3, Rust stable release build
-  (`opt-level = 3`).
+  (`opt-level = 3`), jrnl-rs at commit `2cec32f`.
 
 ## Results
 
 | Case | jrnl v4.6 (Python) | jrnl-rs (Rust) | Ratio |
 |---|---|---|---|
-| Display `-n 10` | 274.2 ms | 5.5 ms | 49.4x |
-| Tag search `@rust` | 324.4 ms | 8.9 ms | 36.3x |
-| `--tags` summary | 286.7 ms | 6.9 ms | 41.8x |
-| Full-text search `-contains` | 411.4 ms | 8.9 ms | 46.2x |
-| Write one entry | 330.4 ms | 5.4 ms | 61.2x |
+| Display `-n 10` | 286.6 ms | 6.1 ms | 47.3x |
+| Tag search `@rust` | 314.0 ms | 9.8 ms | 32.1x |
+| `--tags` summary | 295.2 ms | 8.0 ms | 37.1x |
+| Full-text search `-contains` | 393.3 ms | 10.5 ms | 37.6x |
+| Write one entry | 328.9 ms | 5.8 ms | 56.6x |
 
 | Memory (peak RSS) | jrnl v4.6 | jrnl-rs |
 |---|---|---|
-| Display `-n 10` | 25,328 KiB | 11,416 KiB |
-| Tag search `@rust` | 25,732 KiB | 11,396 KiB |
+| Display `-n 10` / tag search `@rust` | 25,308–25,608 KiB | 11,424–11,472 KiB |
 
 | Size | |
 |---|---|
-| jrnl-rs release binary | 1.87 MB (single file, no runtime) |
-| jrnl v4.6 installed size | 55 MB (site-packages, excluding the Python interpreter) |
+| jrnl-rs release binary | 9.24 MB (9,245,056 bytes, single file, no runtime) |
+| jrnl v4.6 installed size | 37.0 MB (jrnl and its dependencies in site-packages, excluding pip and the Python interpreter) |
 
 ## Output equivalence
 

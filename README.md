@@ -112,11 +112,11 @@ machine. Full method and results: [BENCHMARK.md](BENCHMARK.md).
 
 | Case | jrnl v4.6 (Python) | jrnl-rs |
 |---|---|---|
-| Display `-n 10` | 274.2 ms | 5.5 ms |
-| Tag search | 324.4 ms | 8.9 ms |
-| Write one entry | 330.4 ms | 5.4 ms |
+| Display `-n 10` | 286.6 ms | 6.1 ms |
+| Tag search | 314.0 ms | 9.8 ms |
+| Write one entry | 328.9 ms | 5.8 ms |
 
-Peak memory (RSS) for display: 25,328 KiB (Python) vs 11,416 KiB
+Peak memory (RSS): 25,308–25,608 KiB (Python) vs 11,424–11,472 KiB
 (Rust). Release binary size: 9.24 MB, single file.
 
 Output equivalence with jrnl v4.6 was verified byte-for-byte on the
