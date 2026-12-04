@@ -1,12 +1,53 @@
-# jrnl-rs
+<p align="center">
+<img src="assets/wordmark.svg" width="320" alt="jrnl-rs" />
+</p>
 
-A reimplementation of [jrnl](https://github.com/jrnl-org/jrnl) in Rust.
+<p align="center">
+<a href="https://github.com/deshihito/jrnl-rs/actions/workflows/ci.yml"><img src="https://github.com/deshihito/jrnl-rs/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI" /></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-green.svg" alt="License: GPL-3.0-only" /></a>
+</p>
+
+<p align="center">
+<strong>English</strong>
+| <a href="README.ja.md">日本語</a>
+</p>
+
+jrnl-rs is a reimplementation of [jrnl](https://github.com/jrnl-org/jrnl) in Rust.
 
 jrnl is a command-line journaling application that stores entries in a
 plain-text file. jrnl-rs reads and writes the same file format, reads
 the same YAML configuration, and accepts the same command-line flags
 for the features listed below. Existing jrnl journals can be used
 without conversion.
+
+## In a Nutshell
+
+To make a new entry, enter:
+
+```sh
+jrnl 2026-12-01 09:00: Called in sick. Used the time to clean the house and write my book.
+```
+
+`2026-12-01 09:00:` is interpreted by jrnl-rs as a timestamp.
+Everything until the first sentence ending (either `.`, `?`, or `!`)
+is interpreted as the title, and the rest as the body. In the journal
+file, the result looks like this (with the default `timeformat`,
+`"%F %r"`):
+
+```
+[2026-12-01 09:00:00 AM] Called in sick.
+Used the time to clean the house and write my book.
+```
+
+Calling `jrnl` with no arguments at all shows recent entries.
+
+## Documentation
+
+The upstream jrnl documentation at https://jrnl.sh describes the
+journal format, configuration and command-line interface that jrnl-rs
+shares. The compatibility scope of this reimplementation is listed
+under [Compatibility](#compatibility) below; implementation notes are
+in `docs/SPEC.md`.
 
 ## Install
 
@@ -131,6 +172,16 @@ cargo test
 
 82 tests, including round-trip parsing tests that use jrnl's own test
 journal files.
+
+## Contributing
+
+Issues and pull requests are accepted at
+https://github.com/deshihito/jrnl-rs. Run the test suite (`cargo test`)
+before submitting a change.
+
+jrnl-rs is an independent reimplementation. The original jrnl is
+developed by the jrnl contributors at
+https://github.com/jrnl-org/jrnl.
 
 ## License
 

@@ -1,0 +1,188 @@
+<p align="center">
+<img src="assets/wordmark.svg" width="320" alt="jrnl-rs" />
+</p>
+
+<p align="center">
+<a href="https://github.com/deshihito/jrnl-rs/actions/workflows/ci.yml"><img src="https://github.com/deshihito/jrnl-rs/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI" /></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-green.svg" alt="License: GPL-3.0-only" /></a>
+</p>
+
+<p align="center">
+<a href="README.md">English</a>
+| <strong>日本語</strong>
+</p>
+
+jrnl-rs は [jrnl](https://github.com/jrnl-org/jrnl) の Rust による
+再実装です。
+
+jrnl は、エントリをプレーンテキストファイルに保存するコマンドライン
+の日誌アプリケーションです。jrnl-rs は同じファイル形式を読み書きし、
+同じ YAML 設定を読み、以下に挙げる機能については同じコマンドライン
+フラグを受け付けます。既存の jrnl のジャーナルは変換なしで使えます。
+
+## 要点（In a Nutshell）
+
+新しいエントリを作るには、次のように入力します:
+
+```sh
+jrnl 2026-12-01 09:00: Called in sick. Used the time to clean the house and write my book.
+```
+
+`2026-12-01 09:00:` は jrnl-rs によってタイムスタンプとして解釈
+されます。最初の文末記号（`.`、`?`、`!` のいずれか）までがタイトル、
+残りが本文として解釈されます。ジャーナルファイルでは、結果は次の
+ようになります（既定の `timeformat`、`"%F %r"` の場合）:
+
+```
+[2026-12-01 09:00:00 AM] Called in sick.
+Used the time to clean the house and write my book.
+```
+
+引数なしで `jrnl` を呼ぶと、最近のエントリが表示されます。
+
+## ドキュメント
+
+本家 jrnl のドキュメント（https://jrnl.sh）には、jrnl-rs が共有する
+ジャーナル形式、設定、コマンドラインインターフェースが記載されて
+います。この再実装の互換範囲は下記の[互換性](#互換性)に挙げ、
+実装上の注記は `docs/SPEC.md` にあります。
+
+## インストール
+
+Rust ツールチェーンが必要です。
+
+```
+cargo build --release
+# binary: target/release/jrnl
+```
+
+または:
+
+```
+cargo install --path .
+```
+
+## 使い方
+
+```
+jrnl Wrote an entry today. @tag
+jrnl -n 10
+jrnl @tag
+jrnl -from 2026-01-01 -to 2026-01-31
+jrnl --tags
+```
+
+設定は jrnl と同じ場所から読みます:
+`$XDG_CONFIG_HOME/jrnl/jrnl.yaml`、なければ `~/.jrnl_config`。
+複数のジャーナル（設定の `journals:`）とジャーナルごとの上書きに
+対応します。
+
+## 互換性
+
+実装済み:
+
+- エントリの書き込み（引数、`date:` プレフィックス、標準入力）、
+  複数ジャーナル
+- 表示: `-n`、`--short`、jrnl の出力と同一の pretty 形式
+- フィルタ: `-on`、`-from` / `-to`、`-month` / `-day` / `-year`、
+  `-today-in-history`、タグ検索、`-contains`、`-and`、`-not`、
+  `-starred`、`-tagged`
+- 編集: `--edit`、`--delete`、`--change-time`、`--template`、
+  エントリ本文が与えられない場合に設定されたエディタを開くこと
+- エクスポート形式（`--format`、設定の `display_format` 経由も可）:
+  boxed、calendar、dates、fancy、heatmap、json、markdown、md、
+  pretty、short、tags、text、txt、xml、yaml。`--file` は単一ファイル
+  へ、ディレクトリが与えられた場合はエントリごとに1ファイルへ書く
+- 日付: `last monday`、`3 days ago`、`jan 12` のような自然言語の
+  入力を、jrnl と同じ方法で解釈
+- `--tags`、`--list`、`--diagnostic`、`--config-override`
+- 設定ファイルの自動アップグレード: 既定キーが欠けた設定（または
+  古い `version` の設定）は読み込み時に補完して書き戻され、jrnl の
+  「Configuration updated」の通知が表示される
+- 引数エラーは一般的なケース（未知のフラグ、オプション値の不足、
+  `--config-override` の引数の数、不正な `-n` / `--format` の値、
+  曖昧な省略形）について jrnl の argparse と一致し、終了コードも
+  同じ 2。`--help` と `--version` は jrnl のテキストを表示する
+- `calendar` / `heatmap` エクスポートは、jrnl の rich コンソールと
+  同様に端末の幅と色対応に従う（パイプ時は80桁・色なし）
+- ジャーナルファイル形式。設定された `timeformat`（既定は
+  `"%F %r"`）で書かれるタイムスタンプを含む
+- 暗号化ジャーナル: jrnl v3 形式を読み書きし、旧 v1・v2 ファイルは
+  読み込んで次の保存時に v3 へアップグレードする。`--encrypt` と
+  `--decrypt` に対応。パスワードは OS キーリングが利用できる場合は
+  そこから取得し（サービス `jrnl`、ユーザー名 = ジャーナル名）、
+  新しいパスワードの保存は jrnl と同じ方法で提案され、バックエンド
+  が存在しない場合は jrnl の「Keyring backend not found」パネルが
+  表示される。それ以外の場合は端末でパスワードの入力を求める。
+  実在の Secret Service バックエンド（gnome-keyring）に対する相互
+  運用は jrnl v4.6 と双方向で検証済み: jrnl が保存したパスワードを
+  jrnl-rs が取得でき、jrnl-rs が保存したパスワードを jrnl が取得
+  できる
+- `--import` は別の jrnl ファイルからエントリを取り込み
+  （`--file`、または標準入力）、jrnl と同様に重複をスキップする
+- フォルダ形式ジャーナル: `YYYY/MM/DD.txt` ファイルのディレクトリを
+  1つのジャーナルとして読み書きする。フォルダ構成が各エントリの
+  日付を決め、保存時は変更されたエントリの日付だけが書き直される
+  （jrnl と同じ）
+- DayOne 形式ジャーナル: `.dayone` パッケージ（XML plist の
+  `.doentry` ファイル）を読み書きし、UUID、タイムゾーン、タグ、
+  スター付きフラグ、Creator 属性を含む。保存時は変更されたエントリ
+  のファイルだけが書き直され、削除されたエントリのファイルは除去
+  される。形式は jrnl と同じ方法でジャーナルのパスから検出される。
+  フォルダ形式と DayOne 形式のジャーナルは暗号化できない
+
+未実装、または意図的に異なる点:
+
+- jrnl v4.6 自身がエラーになる箇所の一部は再現していない:
+  例として DayOne ジャーナルに対する `--delete` と、`xml`
+  エクスポート（後者は jrnl がクラッシュする。jrnl-rs は意図された
+  出力を書く）
+- `json` エクスポートでは、jrnl はタグを実行ごとに変わる順序で
+  出力する。jrnl-rs は固定の順序を使う。内容は同じ
+- 引数なしで `jrnl` を実行すると最近のエントリが表示される。
+  jrnl はその場合エディタを開く
+- 引数パースエラーは上記の一般的なケースについて一致させている。
+  その範囲外のケース（例: 短いフラグのクラスタ）は文面が異なる
+  場合がある
+
+## ベンチマーク
+
+呼び出しごとの壁時計時間の中央値。ジャーナルは1,000エントリ、
+同一マシン。完全な方法と結果は [BENCHMARK.md](BENCHMARK.md) に
+あります。
+
+| ケース | jrnl v4.6 (Python) | jrnl-rs |
+|---|---|---|
+| 表示 `-n 10` | 286.6 ms | 6.1 ms |
+| タグ検索 | 314.0 ms | 9.8 ms |
+| エントリ1件の書き込み | 328.9 ms | 5.8 ms |
+
+ピークメモリ (RSS): 25,308–25,608 KiB (Python) 対
+11,424–11,472 KiB (Rust)。リリースバイナリサイズ: 9.24 MB、
+単一ファイル。
+
+jrnl v4.6 との出力の等価性は、BENCHMARK.md に挙げた読み取り系
+コマンドについてバイト単位で検証済みで、ファイル互換性は双方向で
+検証済みです。
+
+## テスト
+
+```
+cargo test
+```
+
+82件のテスト。jrnl 自身のテスト用ジャーナルファイルを使う往復
+パーステストを含みます。
+
+## コントリビュート
+
+Issue と pull request は https://github.com/deshihito/jrnl-rs で
+受け付けます。変更を提出する前にテストスイート（`cargo test`）を
+実行してください。
+
+jrnl-rs は独立した再実装です。本家 jrnl は jrnl コントリビューター
+によって https://github.com/jrnl-org/jrnl で開発されています。
+
+## ライセンス
+
+GPL-3.0-only。jrnl と同じライセンスです。
