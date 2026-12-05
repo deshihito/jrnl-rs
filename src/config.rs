@@ -99,6 +99,12 @@ pub struct Config {
     /// upgrade): the path the upgraded config was written to. The
     /// caller announces it with jrnl's "Configuration updated" panel.
     pub upgraded_config_path: Option<PathBuf>,
+    /// The `journals:` values exactly as written in the config file
+    /// (a path string, or a mapping of per-journal options), in
+    /// config-file order. jrnl's `--list --format json/yaml` dumps
+    /// this raw structure, so it is kept alongside the scoped
+    /// [`JournalConfig`] view.
+    pub journal_raw_values: Vec<(String, serde_yaml::Value)>,
 }
 
 impl Default for Config {
@@ -133,6 +139,10 @@ impl Default for Config {
             version: None,
             source_path: None,
             upgraded_config_path: None,
+            journal_raw_values: vec![(
+                DEFAULT_JOURNAL_KEY.to_string(),
+                serde_yaml::Value::String(default_journal_path().to_string_lossy().into_owned()),
+            )],
         }
     }
 }
@@ -215,7 +225,13 @@ impl Config {
                 std::fs::write(&target, &new_text).with_context(|| {
                     format!("failed to write config file {}", target.display())
                 })?;
-                let mut config = Config::from_yaml_str(&new_text)
+                // Parse the ORIGINAL text, not the rewritten one:
+                // jrnl keeps its in-memory config dict (whose key
+                // order is the file's order — visible in `--list`
+                // output), while the file on disk gets the sorted
+                // rewrite. from_yaml_str layers the same defaults
+                // the upgrade would add.
+                let mut config = Config::from_yaml_str(&text)
                     .with_context(|| format!("failed to parse config file {}", path.display()))?;
                 // After an upgrade jrnl's config lives at the write
                 // target (relevant when upgrading a legacy config).
@@ -304,6 +320,14 @@ impl Config {
         }
 
         if let Some(journals) = get(root, "journals") {
+            if let Value::Mapping(m) = journals {
+                config.journal_raw_values = m
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        k.as_str().map(|name| (name.to_string(), v.clone()))
+                    })
+                    .collect();
+            }
             config.journals = parse_journals(journals, &config)?;
         }
         Ok(config)
@@ -610,6 +634,38 @@ fn parse_journals(value: &Value, config: &Config) -> Result<Vec<JournalConfig>> 
                         .or_else(|| config.display_format.clone()),
                 }
             }
+            // Any other scalar (a number, a bool, null): jrnl does
+            // not validate journal values at load time — `--list`
+            // prints them and only opening the journal fails — so
+            // keep the value's text form as the path instead of
+            // rejecting the whole config.
+            Value::Number(n) => JournalConfig {
+                name: name.clone(),
+                path: PathBuf::from(n.to_string()),
+                encrypt: config.encrypt,
+                encrypt_jrnlv1: config.encrypt_jrnlv1,
+                editor: None,
+                template: None,
+                display_format: config.display_format.clone(),
+            },
+            Value::Bool(b) => JournalConfig {
+                name: name.clone(),
+                path: PathBuf::from(if *b { "True" } else { "False" }),
+                encrypt: config.encrypt,
+                encrypt_jrnlv1: config.encrypt_jrnlv1,
+                editor: None,
+                template: None,
+                display_format: config.display_format.clone(),
+            },
+            Value::Null => JournalConfig {
+                name: name.clone(),
+                path: PathBuf::from("None"),
+                encrypt: config.encrypt,
+                encrypt_jrnlv1: config.encrypt_jrnlv1,
+                editor: None,
+                template: None,
+                display_format: config.display_format.clone(),
+            },
             _ => bail!("journal '{name}' must be a path string or a mapping"),
         };
         journals.push(journal);

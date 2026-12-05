@@ -64,6 +64,12 @@ struct Cli {
     #[arg(long, visible_alias = "ls", help = "List all configured journals")]
     list: bool,
 
+    /// `-ls`: jrnl's deprecated spelling of `--list`; it prints a
+    /// deprecation panel before the listing (set by argv
+    /// preprocessing, which maps the exact token `-ls` here).
+    #[arg(long = "list-deprecated", hide = true)]
+    list_deprecated: bool,
+
     #[arg(long, help = "Show diagnostic information")]
     diagnostic: bool,
 
@@ -76,8 +82,10 @@ struct Cli {
     #[arg(long = "import", help = "Import entries from another journal")]
     import: bool,
 
+    // String, not PathBuf: clap rejects an empty `--file=` value
+    // for PathBuf fields, while jrnl (argparse) accepts it.
     #[arg(long, value_name = "FILENAME", help = "File to read from / write to, depending on the command")]
-    file: Option<PathBuf>,
+    file: Option<String>,
 
     // ----- writing -----
     #[arg(long, value_name = "PATH", help = "Path to a template file. Can be a local path, absolute path, or a path relative to $XDG_DATA_HOME/jrnl/templates/")]
@@ -187,7 +195,7 @@ struct Cli {
     config_override: Vec<String>,
 
     #[arg(long = "config-file", value_name = "PATH", help = "Use an alternate config file")]
-    config_file: Option<PathBuf>,
+    config_file: Option<String>,
 
     /// Entry text, search terms, or a leading `journal:` name.
     #[arg(value_name = "TEXT")]
@@ -340,6 +348,151 @@ const SHORT_OPTS: &[OptSpec] = &[
     spec("-not", "-not", OptKind::NotOpt),
 ];
 
+/// Single-dash options in jrnl's args.py registration order — the
+/// order CPython's argparse lists ambiguous matches in (its option
+/// map is insertion-ordered).
+const SHORT_OPTS_REGISTRATION: &[&str] = &[
+    "-h",
+    "-v",
+    "-ls",
+    "-i",
+    "-on",
+    "-today-in-history",
+    "-month",
+    "-day",
+    "-year",
+    "-from",
+    "-to",
+    "-until",
+    "-contains",
+    "-and",
+    "-starred",
+    "-tagged",
+    "-n",
+    "-not",
+    "-s",
+    "-o",
+];
+
+fn short_spec(display: &str) -> Option<OptSpec> {
+    SHORT_OPTS.iter().find(|s| s.display == display).copied()
+}
+
+/// The option a cluster expansion can continue into: CPython only
+/// re-parses the tail of a single-dash token as further options
+/// whose string is exactly one dash plus one character.
+fn single_char_spec(tok: &str) -> Option<OptSpec> {
+    if tok.len() == 2 {
+        short_spec(tok)
+    } else {
+        None
+    }
+}
+
+enum ClusterOutcome {
+    /// Done with this token; `consumed` extra argv tokens were used
+    /// as a trailing option value.
+    Continue { consumed: usize },
+    Help,
+    Error(String),
+}
+
+/// CPython argparse's handling of a single-dash token whose first
+/// two characters are a registered option (`-oFILE`, `-sh`,
+/// `-sn 3`, ...): the first option consumes the tail as its
+/// explicit argument; a no-argument option instead re-parses the
+/// tail as more single-character options (`-sh` = `-s` + `-h`),
+/// and a tail that does not start a known option becomes an
+/// "unrecognized" remainder (`-starredx` leaves `-tarredx`).
+#[allow(clippy::too_many_arguments)]
+fn cluster_expand(
+    first: OptSpec,
+    rest: &str,
+    argv: &[String],
+    i: usize,
+    out: &mut Vec<String>,
+    unknowns: &mut Vec<String>,
+    version_seen: &mut bool,
+) -> ClusterOutcome {
+    let mut cur = first;
+    let mut rest = rest.to_string();
+    let mut consumed = 0usize;
+    loop {
+        match cur.kind {
+            OptKind::Flag => {
+                if cur.is_help {
+                    return ClusterOutcome::Help;
+                }
+                if cur.display == "-v" {
+                    *version_seen = true;
+                }
+                out.push(cur.out.to_string());
+                if rest.is_empty() {
+                    break;
+                }
+                if rest.starts_with('-') {
+                    return ClusterOutcome::Error(format!(
+                        "argument {}: ignored explicit argument '{rest}'",
+                        cur.display
+                    ));
+                }
+                let next_tok = format!("-{}", rest.chars().next().unwrap());
+                match single_char_spec(&next_tok) {
+                    Some(spec) => {
+                        cur = spec;
+                        rest = rest.chars().skip(1).collect();
+                    }
+                    None => {
+                        unknowns.push(format!("-{rest}"));
+                        break;
+                    }
+                }
+            }
+            OptKind::One => {
+                out.push(cur.out.to_string());
+                if !rest.is_empty() {
+                    out.push(encode_value(&rest));
+                } else {
+                    match argv.get(i + 1 + consumed).filter(|t| is_value_token(t)) {
+                        Some(v) => {
+                            out.push(encode_value(v));
+                            consumed += 1;
+                        }
+                        None => {
+                            return ClusterOutcome::Error(format!(
+                                "argument {}: expected one argument",
+                                cur.display
+                            ));
+                        }
+                    }
+                }
+                break;
+            }
+            OptKind::OptOne => {
+                out.push(cur.out.to_string());
+                if !rest.is_empty() {
+                    if let Err(e) = check_int_value(&cur, &rest) {
+                        return ClusterOutcome::Error(e);
+                    }
+                    out.push(normalize_limit_value(&rest));
+                } else if let Some(v) = argv.get(i + 1 + consumed).filter(|t| is_value_like(t)) {
+                    if let Err(e) = check_int_value(&cur, v) {
+                        return ClusterOutcome::Error(e);
+                    }
+                    out.push(normalize_limit_value(v));
+                    consumed += 1;
+                }
+                break;
+            }
+            _ => {
+                out.push(cur.out.to_string());
+                break;
+            }
+        }
+    }
+    ClusterOutcome::Continue { consumed }
+}
+
 enum Resolve {
     Found(OptSpec),
     Ambiguous(Vec<&'static str>),
@@ -370,6 +523,82 @@ fn resolve_opt(typed: &str, table: &[OptSpec]) -> Resolve {
 /// negative-number-like options).
 fn is_value_like(tok: &str) -> bool {
     tok == "-" || !tok.starts_with('-') || is_negative_number(tok)
+}
+
+/// Sentinel prefix that carries negative-number text tokens
+/// (`-3.5`, `-.5`) through the clap pass, which would otherwise
+/// reject them as unknown flags. jrnl's argparse treats them as
+/// positional text (its negative-number matcher); the sentinel is
+/// stripped again right after clap parses (see
+/// [`decode_negnum_fields`]).
+const NEGNUM_SENTINEL: &str = "\u{1}negnum\u{1}";
+
+/// Encodes a token that is about to be pushed as a *separate* argv
+/// token (entry text or an option value) if it is a negative float.
+fn encode_value(tok: &str) -> String {
+    if tok.contains('.') && is_negative_number(tok) {
+        format!("{NEGNUM_SENTINEL}{tok}")
+    } else {
+        tok.to_string()
+    }
+}
+
+fn decode_value(s: &mut String) {
+    if let Some(rest) = s.strip_prefix(NEGNUM_SENTINEL) {
+        *s = rest.to_string();
+    }
+}
+
+/// Strips the negative-number sentinel from every free-text field
+/// clap may have received it in.
+fn decode_negnum_fields(cli: &mut Cli) {
+    for s in cli.text.iter_mut() {
+        decode_value(s);
+    }
+    for opt in [
+        &mut cli.on_date,
+        &mut cli.month,
+        &mut cli.day,
+        &mut cli.year,
+        &mut cli.start_date,
+        &mut cli.end_date,
+        &mut cli.template,
+        &mut cli.format,
+        &mut cli.change_time,
+    ] {
+        if let Some(s) = opt.as_mut() {
+            decode_value(s);
+        }
+    }
+    for s in cli
+        .contains
+        .iter_mut()
+        .chain(cli.excluded.iter_mut())
+        .chain(cli.config_override.iter_mut())
+    {
+        decode_value(s);
+    }
+    for f in [&mut cli.file, &mut cli.config_file] {
+        if let Some(s) = f.as_mut() {
+            decode_value(s);
+        }
+    }
+}
+
+/// A token of the form `-\d+`. jrnl rewrites these to `-n \d+`
+/// before argparse runs, so they are always option tokens, never
+/// option values or plain text.
+fn is_pure_digit_negative(tok: &str) -> bool {
+    tok.len() > 1
+        && tok.starts_with('-')
+        && !tok[1..].is_empty()
+        && tok[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// Whether argparse would consume this token as an option's value:
+/// value-like, and not a pure-digit negative (see above).
+fn is_value_token(tok: &str) -> bool {
+    is_value_like(tok) && !is_pure_digit_negative(tok)
 }
 
 fn is_negative_number(tok: &str) -> bool {
@@ -429,11 +658,11 @@ fn normalize_limit_value(value: &str) -> String {
 /// abbreviations (`--conf`, `-cont`, `--ver`, ...) are expanded to
 /// the canonical option for the clap pass.
 ///
-/// Deliberately not modelled (clap handles them as before): short
-/// clusters other than `-n`/`-o`/`-i` attached values (`-sh`), the
-/// `-n=3` spelling's exact provenance, and values attached to
-/// single-dash long options (`-on2020-01-01`, which argparse reads
-/// as `-o` with a value — as does this scan).
+/// Single-dash clusters and attached values are modelled the way
+/// CPython's `_get_option_tuples` resolves them (see
+/// [`cluster_expand`]): `-sh` is `-s` + `-h`, `-on2020-01-01` is
+/// `-o` with the value `n2020-01-01`, and a token that matches both
+/// a short split and a longer prefix (`-st`) is ambiguous.
 fn argparse_scan(argv: &[String]) -> ArgParseVerdict {
     let mut out: Vec<String> = Vec::with_capacity(argv.len());
     if argv.is_empty() {
@@ -443,18 +672,37 @@ fn argparse_scan(argv: &[String]) -> ArgParseVerdict {
     let mut unknowns: Vec<String> = Vec::new();
     let mut version_seen = false;
     let mut bare_not_seen = false;
-    let mut after_ddash = false;
+    // jrnl's `parse_intermixed_args` gives `--` a meaning unlike the
+    // usual one (verified against jrnl v4.6): a `--` that appears
+    // before any entry-text token is silently dropped and parsing
+    // continues as if it were not there (`jrnl -- -n 2` sets the
+    // limit); only a `--` after a text token — or a second `--` —
+    // starts the protected region in which everything is text.
+    let mut text_seen = false;
+    let mut ddash_dropped = false;
+    let mut protecting = false;
     let mut i = 1;
     while i < argv.len() {
         let tok = argv[i].clone();
-        if after_ddash {
-            out.push(tok);
+        if protecting {
+            // jrnl's `-123` rewrite runs before argparse, so it
+            // applies here too: the token becomes the literal text
+            // "-n 123".
+            if is_pure_digit_negative(&tok) {
+                out.push(format!("-n {}", &tok[1..]));
+            } else {
+                out.push(tok);
+            }
             i += 1;
             continue;
         }
         if tok == "--" {
-            after_ddash = true;
-            out.push(tok);
+            if text_seen || ddash_dropped {
+                protecting = true;
+                out.push(tok);
+            } else {
+                ddash_dropped = true;
+            }
             i += 1;
             continue;
         }
@@ -469,9 +717,10 @@ fn argparse_scan(argv: &[String]) -> ArgParseVerdict {
             continue;
         }
         // A negative float (`-3.5`) is not an option to argparse; it
-        // is entry text.
+        // is entry text (carried through clap under a sentinel).
         if is_value_like(&tok) {
-            out.push(tok);
+            text_seen = true;
+            out.push(encode_value(&tok));
             i += 1;
             continue;
         }
@@ -488,6 +737,59 @@ fn argparse_scan(argv: &[String]) -> ArgParseVerdict {
                 format!("-{name_part}")
             };
             let table = if is_long { LONG_OPTS } else { SHORT_OPTS };
+            // CPython's `_get_option_tuples` for a single-dash token
+            // with no `=`: an exact match has already won above all
+            // (handled by the resolve below); otherwise the token is
+            // interpreted both as <short option><tail> and as a
+            // prefix of longer options, and more than one
+            // interpretation is an ambiguity error.
+            if !is_long
+                && attached.is_none()
+                && tok.len() > 2
+                && tok.is_ascii()
+                && !SHORT_OPTS.iter().any(|s| s.display == tok)
+            {
+                let short_prefix = &tok[..2];
+                let mut tuples: Vec<(OptSpec, Option<String>)> = Vec::new();
+                for disp in SHORT_OPTS_REGISTRATION {
+                    let s = short_spec(disp).expect("registration list matches SHORT_OPTS");
+                    if *disp == short_prefix {
+                        tuples.push((s, Some(tok[2..].to_string())));
+                    } else if disp.starts_with(tok.as_str()) {
+                        tuples.push((s, None));
+                    }
+                }
+                if tuples.len() > 1 {
+                    return ArgParseVerdict::Error(format!(
+                        "ambiguous option: {tok} could match {}",
+                        tuples
+                            .iter()
+                            .map(|(s, _)| s.display)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                if let Some((s, Some(rest))) = tuples.into_iter().next() {
+                    match cluster_expand(
+                        s,
+                        &rest,
+                        argv,
+                        i,
+                        &mut out,
+                        &mut unknowns,
+                        &mut version_seen,
+                    ) {
+                        ClusterOutcome::Continue { consumed } => {
+                            i += 1 + consumed;
+                            continue;
+                        }
+                        ClusterOutcome::Help => return ArgParseVerdict::Help,
+                        ClusterOutcome::Error(e) => return ArgParseVerdict::Error(e),
+                    }
+                }
+                // Zero tuples, or a single prefix tuple: fall through
+                // to the ordinary resolve (unique prefix / unknown).
+            }
             match resolve_opt(&typed, table) {
                 Resolve::Ambiguous(candidates) => {
                     return ArgParseVerdict::Error(format!(
@@ -551,20 +853,25 @@ fn argparse_scan(argv: &[String]) -> ArgParseVerdict {
                                 if let Err(e) = check_format_choice(&found, v) {
                                     return ArgParseVerdict::Error(e);
                                 }
-                                if is_long {
+                                if v.is_empty() {
+                                    // argparse `--file=`: the empty
+                                    // string is the value.
+                                    out.push(found.out.to_string());
+                                    out.push(String::new());
+                                } else if is_long {
                                     out.push(format!("{}={}", found.out, v));
                                 } else {
                                     out.push(found.out.to_string());
-                                    out.push(v.clone());
+                                    out.push(encode_value(v));
                                 }
                             } else {
                                 out.push(found.out.to_string());
-                                match argv.get(i + 1).filter(|t| is_value_like(t)) {
+                                match argv.get(i + 1).filter(|t| is_value_token(t)) {
                                     Some(v) => {
                                         if let Err(e) = check_format_choice(&found, v) {
                                             return ArgParseVerdict::Error(e);
                                         }
-                                        out.push(v.clone());
+                                        out.push(encode_value(v));
                                         i += 1;
                                     }
                                     None => {
@@ -577,17 +884,24 @@ fn argparse_scan(argv: &[String]) -> ArgParseVerdict {
                             }
                         }
                         OptKind::Two => {
-                            let mut have = 0;
-                            if let Some(v) = &attached {
-                                out.push(format!("{}={}", found.out, v));
-                                have = 1;
-                            } else {
-                                out.push(found.out.to_string());
+                            // An `=`-attached value never satisfies a
+                            // two-argument option in argparse: the
+                            // explicit argument counts as one pattern
+                            // slot, the action still expects 2, and
+                            // parsing fails on the spot — no matter
+                            // what follows on the command line.
+                            if attached.is_some() {
+                                return ArgParseVerdict::Error(format!(
+                                    "argument {}: expected 2 arguments",
+                                    found.display
+                                ));
                             }
+                            let mut have = 0;
+                            out.push(found.out.to_string());
                             while have < 2 {
-                                match argv.get(i + 1).filter(|t| is_value_like(t)) {
+                                match argv.get(i + 1).filter(|t| is_value_token(t)) {
                                     Some(v) => {
-                                        out.push(v.clone());
+                                        out.push(encode_value(v));
                                         i += 1;
                                         have += 1;
                                     }
@@ -629,15 +943,15 @@ fn argparse_scan(argv: &[String]) -> ArgParseVerdict {
                             // parse_not_arg rules to them.
                             out.push(found.out.to_string());
                             if let Some(v) = &attached {
-                                out.push(v.clone());
+                                out.push(encode_value(v));
                             } else if let Some(next) = argv.get(i + 1) {
-                                if is_value_like(next)
+                                if is_value_token(next)
                                     || matches!(
                                         next.as_str(),
                                         "-starred" | "--starred" | "-tagged" | "--tagged"
                                     )
                                 {
-                                    out.push(next.clone());
+                                    out.push(encode_value(next));
                                     i += 1;
                                 } else {
                                     bare_not_seen = true;
@@ -652,9 +966,9 @@ fn argparse_scan(argv: &[String]) -> ArgParseVerdict {
                             } else {
                                 out.push(found.out.to_string());
                                 if let Some(v) =
-                                    argv.get(i + 1).filter(|t| is_value_like(t))
+                                    argv.get(i + 1).filter(|t| is_value_token(t))
                                 {
-                                    out.push(v.clone());
+                                    out.push(encode_value(v));
                                     i += 1;
                                 }
                             }
@@ -666,6 +980,7 @@ fn argparse_scan(argv: &[String]) -> ArgParseVerdict {
             }
         }
         // Plain text (entry text / search terms).
+        text_seen = true;
         out.push(tok);
         i += 1;
     }
@@ -702,7 +1017,8 @@ fn main() {
         }
         ArgParseVerdict::Ok(expanded) => expanded,
     };
-    let cli = Cli::parse_from(preprocess_args(argv));
+    let mut cli = Cli::parse_from(preprocess_args(argv));
+    decode_negnum_fields(&mut cli);
     if cli.not_missing {
         // jrnl's argparse reports this as a usage error (exit code 2).
         eprintln!("{ARGPARSE_USAGE}");
@@ -744,7 +1060,7 @@ fn preprocess_args(argv: Vec<String>) -> Vec<String> {
         ("-month", "--month"),
         ("-day", "--day"),
         ("-year", "--year"),
-        ("-ls", "--list"),
+        ("-ls", "--list-deprecated"),
         ("-i", "--file"),
         ("-o", "--file"),
     ];
@@ -829,7 +1145,8 @@ fn run(cli: Cli) -> Result<()> {
     // jrnl runs --diagnostic as a pre-config command: it never loads
     // (and therefore never upgrades) the config.
     if cli.diagnostic {
-        let config = Config::load_no_upgrade(cli.config_file.as_deref())?;
+        let config =
+            Config::load_no_upgrade(cli.config_file.as_deref().map(Path::new))?;
         println!("jrnl-rs {}", env!("CARGO_PKG_VERSION"));
         println!(
             "config: {}",
@@ -848,11 +1165,11 @@ fn run(cli: Cli) -> Result<()> {
     // jrnl reports a missing --config-file with an ERROR panel
     // (MsgText.AltConfigNotFound), not a bare error.
     if let Some(path) = &cli.config_file {
-        if !path.exists() {
+        if !Path::new(path).exists() {
             print_boxed_msg(
                 &format!(
                     "Alternate configuration file not found at the given path:\n    {}",
-                    path.display()
+                    path
                 ),
                 Some("Error"),
             );
@@ -860,7 +1177,7 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 
-    let mut config = Config::load(cli.config_file.as_deref())?;
+    let mut config = Config::load(cli.config_file.as_deref().map(Path::new))?;
     // jrnl announces an automatic config upgrade with a panel
     // (MsgText.ConfigUpdated) as the config is loaded.
     if let Some(path) = &config.upgraded_config_path {
@@ -885,14 +1202,23 @@ fn run(cli: Cli) -> Result<()> {
         );
     }
 
-    if cli.list {
+    if cli.list || cli.list_deprecated {
+        if cli.list_deprecated {
+            // jrnl's deprecated_cmd: the warning panel is printed
+            // first, then the listing runs as usual.
+            print_boxed_msg(
+                "The command -ls is deprecated and will be removed from jrnl soon.\n\
+                 Please use --list or --ls instead.",
+                None,
+            );
+        }
         print_journals(&config, cli.format.as_deref())?;
         return Ok(());
     }
 
     // First text token may name a journal ("work:" or just "work"),
     // mirroring get_journal_name in jrnl's config.py.
-    let (journal_name, journal_prefix_given, mut text) = split_journal_name(&config, &cli.text);
+    let (journal_name, _journal_prefix_given, mut text) = split_journal_name(&config, &cli.text);
 
     // Piped stdin (with no CLI text and no search/action/display flags)
     // is entry text, like jrnl's append mode. An empty pipe falls
@@ -965,26 +1291,21 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     if append {
-        let wants_editor = cli.template.is_some()
-            || journal_cfg.template.is_some()
-            || config.template.is_some()
-            || journal_prefix_given;
-        if text.is_empty() && wants_editor && !stdin_is_tty {
-            // jrnl's append mode loads the template before looking at
-            // stdin, so a missing template file errors first.
+        if text.is_empty() && !stdin_is_tty {
+            // jrnl's append mode loads the template before looking
+            // at stdin, so a missing template file errors first.
             let _ = load_template(&cli, &config, &journal_cfg)?;
-            // It then reads piped stdin as the entry text before ever
-            // opening the editor; an empty pipe (non-empty input was
-            // folded into `text` above) is its NoTextReceived error.
+            // It then reads piped stdin as the entry text; the pipe
+            // was empty here (non-empty input was folded into `text`
+            // above), which is jrnl's NoTextReceived error — bare
+            // `jrnl` never displays entries.
             print_boxed_msg(MSG_NO_TEXT_RECEIVED, None);
             bail!("");
         }
-        if text.is_empty() && !wants_editor {
-            // Bare `jrnl` with nothing to write: jrnl would open the
-            // editor or stdin prompt here; jrnl-rs keeps its v1 display
-            // behaviour for this case.
-            return display_entries(&cli, &config, &journal_cfg, &loaded.journal, &text);
-        }
+        // With a terminal on stdin, bare `jrnl` composes a new entry:
+        // write_entry opens the configured editor (prepopulated with
+        // the template), or the stdin prompt when no editor is set,
+        // exactly like jrnl's append mode.
         write_entry(&cli, &config, &journal_cfg, &mut loaded, &path, &text, &journal_name)
     } else {
         search_mode(&cli, &config, &journal_cfg, &mut loaded, &path, &text)
@@ -1424,7 +1745,11 @@ fn cmd_encrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Resul
         create_password(&journal_cfg.name)?
     };
     let text = loaded.journal.to_text_with_format(&config.timeformat);
-    let out = cli.file.clone().unwrap_or_else(|| path.clone());
+    let out = cli
+        .file
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| path.clone());
     write_bytes(&out, &encryption::encrypt_v3(&text, &password))?;
     // MsgText.JournalEncryptedTo
     print_boxed_msg(&format!("Journal encrypted to {}", out.display()), None);
@@ -1467,7 +1792,11 @@ fn cmd_decrypt(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Resul
     }
     let loaded = load_journal(&path, journal_cfg, config)?;
     let text = loaded.journal.to_text_with_format(&config.timeformat);
-    let out = cli.file.clone().unwrap_or_else(|| path.clone());
+    let out = cli
+        .file
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| path.clone());
     write_bytes(&out, text.as_bytes())?;
     // MsgText.JournalDecryptedTo
     print_boxed_msg(&format!("Journal decrypted to {}", out.display()), None);
@@ -1509,7 +1838,7 @@ fn cmd_import(cli: &Cli, config: &Config, journal_cfg: &JournalConfig) -> Result
 
     let other_text = match &cli.file {
         Some(file) => std::fs::read_to_string(file)
-            .with_context(|| format!("failed to read import file {}", file.display()))?,
+            .with_context(|| format!("failed to read import file {}", file))?,
         None => {
             let mut buf = String::new();
             std::io::stdin()
@@ -2269,7 +2598,8 @@ fn render_entry_list(
         console_width: console_width(),
         console_color: console_color(),
     };
-    match &cli.file {
+    let file_path = cli.file.as_ref().map(PathBuf::from);
+    match &file_path {
         None => {
             let out = export_journal(format, &owned, &opts)?;
             println!("{out}");
@@ -3180,35 +3510,80 @@ fn wrap_text(text: &str, width: usize) -> String {
     out.join("\n")
 }
 
+/// jrnl's `list_journals` (jrnl/output.py), used by `--list`:
+/// the plain listing names the config file and pads journal names
+/// to the longest name (capped at 20); `json` and `yaml` dump the
+/// `{config_path, journals}` structure with the journal values as
+/// written in the config file. Any other `--format` value falls
+/// back to the plain listing, as in jrnl.
 fn print_journals(config: &Config, format: Option<&str>) -> Result<()> {
+    let config_path = config
+        .source_path
+        .clone()
+        .unwrap_or_else(crate::config::default_config_path);
     match format {
         Some("json") => {
             let items: Vec<String> = config
-                .journals
+                .journal_raw_values
                 .iter()
-                .map(|j| {
+                .map(|(name, raw)| {
                     format!(
-                        "{{\"{}\": {}}}",
-                        json_escape(&j.name),
-                        json_escape(&j.path.to_string_lossy())
+                        "{}: {}",
+                        py_json_string(name),
+                        yaml_to_py_json(raw)
                     )
                 })
                 .collect();
-            println!("{{ {} }}", items.join(", "));
+            println!(
+                "{{\"config_path\": {}, \"journals\": {{{}}}}}",
+                py_json_string(&config_path.to_string_lossy()),
+                items.join(", ")
+            );
         }
-        Some(f) if !f.eq_ignore_ascii_case("yaml") && !f.eq_ignore_ascii_case("pretty") => {
-            bail!("--list --format {f} is not yet implemented in jrnl-rs v1 (supported: yaml, json)");
+        Some("yaml") => {
+            let mut out = format!(
+                "config_path: {}\n",
+                yaml_plain_scalar(&config_path.to_string_lossy())
+            );
+            out.push_str("journals:\n");
+            for (name, raw) in &config.journal_raw_values {
+                write_yaml_block(&mut out, name, raw, 1);
+            }
+            // jrnl prints the exporter's string with print(): the
+            // YAML dump already ends in a newline, so the output
+            // ends with a blank line.
+            println!("{out}");
         }
         _ => {
+            let ml = config
+                .journals
+                .iter()
+                .map(|j| j.name.chars().count())
+                .max()
+                .unwrap_or(0)
+                .min(20);
+            let mut out = format!(
+                "Journals defined in config ({})\n",
+                config_path.display()
+            );
             for j in &config.journals {
-                println!("{}: {}", j.name, j.path.display());
+                out.push_str(&format!(
+                    " * {:<ml$} -> {}\n",
+                    j.name,
+                    j.path.display(),
+                    ml = ml
+                ));
             }
+            println!("{out}");
         }
     }
     Ok(())
 }
 
-fn json_escape(s: &str) -> String {
+/// A string as Python's `json.dumps` renders it (the default
+/// `ensure_ascii=True`: non-ASCII is escaped, astral characters as
+/// surrogate pairs).
+fn py_json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -3218,13 +3593,137 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+            c if (c as u32) < 0x7f => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{:04x}", unit));
+                }
+            }
         }
     }
     out.push('"');
     out
 }
+
+/// A YAML config value as Python's `json.dumps` would render the
+/// equivalent Python object (dict keys in file order).
+fn yaml_to_py_json(v: &serde_yaml::Value) -> String {
+    use serde_yaml::Value;
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => py_json_string(s),
+        Value::Sequence(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(yaml_to_py_json)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Mapping(m) => format!(
+            "{{{}}}",
+            m.iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}: {}",
+                        py_json_string(&format!("{}", scalar_to_string(k))),
+                        yaml_to_py_json(v)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Tagged(t) => yaml_to_py_json(&t.value),
+    }
+}
+
+fn scalar_to_string(v: &serde_yaml::Value) -> String {
+    use serde_yaml::Value;
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => "null".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A scalar as ruamel.yaml (jrnl's `--list --format yaml`) emits it:
+/// plain unless the string would be misread (empty, bool/number/
+/// null lookalike, leading indicator, embedded `: ` or ` #`).
+fn yaml_plain_scalar(s: &str) -> String {
+    let needs_quote = s.is_empty()
+        || s != s.trim()
+        || matches!(
+            s.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~"
+        )
+        || s.parse::<f64>().is_ok()
+        || s.starts_with(|c: char| "!&*?|>%@`\"'#,:[]{}- ".contains(c) && c != '-')
+        || s.starts_with("- ")
+        || s.contains(": ")
+        || s.contains(" #")
+        || s.ends_with(':')
+        || s.contains(['\n', '\t', '"', '\'']);
+    if !needs_quote {
+        return s.to_string();
+    }
+    if !s.contains('"') && !s.contains('\\') {
+        format!("\"{s}\"")
+    } else {
+        py_json_string(s)
+    }
+}
+
+/// One `key: value` block of the ruamel-style YAML dump, indenting
+/// nested mappings/sequences by two spaces per level.
+fn write_yaml_block(out: &mut String, key: &str, v: &serde_yaml::Value, indent: usize) {
+    use serde_yaml::Value;
+    let pad = "  ".repeat(indent);
+    match v {
+        Value::Mapping(m) => {
+            out.push_str(&format!("{pad}{}:\n", yaml_plain_scalar(key)));
+            for (k, val) in m.iter() {
+                write_yaml_block(out, &scalar_to_string(k), val, indent + 1);
+            }
+        }
+        Value::Sequence(items) => {
+            out.push_str(&format!("{pad}{}:\n", yaml_plain_scalar(key)));
+            for item in items {
+                out.push_str(&format!(
+                    "{}- {}\n",
+                    "  ".repeat(indent + 1),
+                    yaml_plain_scalar(&scalar_to_string(item))
+                ));
+            }
+        }
+        Value::Bool(b) => {
+            out.push_str(&format!("{pad}{}: {}\n", yaml_plain_scalar(key), b));
+        }
+        Value::Number(n) => {
+            out.push_str(&format!("{pad}{}: {}\n", yaml_plain_scalar(key), n));
+        }
+        Value::Null => {
+            out.push_str(&format!("{pad}{}:\n", yaml_plain_scalar(key)));
+        }
+        Value::String(s) => {
+            out.push_str(&format!(
+                "{pad}{}: {}\n",
+                yaml_plain_scalar(key),
+                yaml_plain_scalar(s)
+            ));
+        }
+        Value::Tagged(t) => write_yaml_block(out, key, &t.value, indent),
+    }
+}
+
+
 
 // ---------- config overrides ----------
 
@@ -3398,6 +3897,122 @@ fn parse_filter_date(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Renders an [`argparse_scan`] verdict for assertions.
+    fn scan(args: &[&str]) -> String {
+        let argv: Vec<String> = std::iter::once("jrnl")
+            .chain(args.iter().copied())
+            .map(|s| s.to_string())
+            .collect();
+        match argparse_scan(&argv) {
+            ArgParseVerdict::Ok(out) => format!("ok:{}", out.join(" ")),
+            ArgParseVerdict::Help => "help".to_string(),
+            ArgParseVerdict::Version => "version".to_string(),
+            ArgParseVerdict::Error(m) => format!("error:{m}"),
+        }
+    }
+
+    #[test]
+    fn scan_cluster_and_attached_short_options() {
+        // CPython `_get_option_tuples`: a token matching both a
+        // short split and a longer prefix is ambiguous, listed in
+        // registration order.
+        assert_eq!(
+            scan(&["-st"]),
+            "error:ambiguous option: -st could match -starred, -s"
+        );
+        assert_eq!(
+            scan(&["-star"]),
+            "error:ambiguous option: -star could match -starred, -s"
+        );
+        // Clusters of one-character flags.
+        assert_eq!(scan(&["-sh"]), "help");
+        assert_eq!(scan(&["-hs"]), "help");
+        assert_eq!(scan(&["-hfoo"]), "help");
+        assert_eq!(scan(&["-vs"]), "version");
+        assert_eq!(scan(&["-sv"]), "version");
+        assert_eq!(scan(&["-sn", "3"]), "ok:jrnl -s -n 3");
+        // Attached values go to the first option: `-o`, also when
+        // the token spells a longer option name.
+        assert_eq!(scan(&["-oFILE"]), "ok:jrnl -o FILE");
+        assert_eq!(scan(&["-iFILE"]), "ok:jrnl -i FILE");
+        assert_eq!(scan(&["-on2020-01-01"]), "ok:jrnl -o n2020-01-01");
+        // A flag cluster tail that is not an option is reported as
+        // the remainder, like argparse's extras.
+        assert_eq!(
+            scan(&["-starredx"]),
+            "error:unrecognized arguments: -tarredx"
+        );
+        assert_eq!(scan(&["-vfoo"]), "error:unrecognized arguments: -foo");
+        assert_eq!(
+            scan(&["-s-foo"]),
+            "error:argument -s: ignored explicit argument '-foo'"
+        );
+        // `-n` consuming the tail as its value.
+        assert_eq!(
+            scan(&["-ns3"]),
+            "error:argument -n: invalid int value: 's3'"
+        );
+        assert_eq!(
+            scan(&["-not@tag"]),
+            "error:argument -n: invalid int value: 'ot@tag'"
+        );
+    }
+
+    #[test]
+    fn scan_attached_values_and_two_arg_options() {
+        // `--config-override=x` never parses in argparse.
+        assert_eq!(
+            scan(&["--config-override=k"]),
+            "error:argument --config-override: expected 2 arguments"
+        );
+        assert_eq!(
+            scan(&["--config-override=k", "v", "w"]),
+            "error:argument --config-override: expected 2 arguments"
+        );
+        // An empty `=` value is a real (empty) value.
+        assert_eq!(scan(&["--file="]), "ok:jrnl --file ");
+        // `-3` is jrnl's `-n 3` rewrite, never an option value.
+        assert_eq!(
+            scan(&["-on", "-3"]),
+            "error:argument -on: expected one argument"
+        );
+        assert_eq!(scan(&["--change-time", "-3"]), "ok:jrnl --change-time -3");
+        // Negative floats are entry text, carried under the sentinel.
+        assert_eq!(
+            scan(&["-3.5"]),
+            format!("ok:jrnl {NEGNUM_SENTINEL}-3.5")
+        );
+    }
+
+    #[test]
+    fn scan_double_dash_intermixed_semantics() {
+        // A `--` before any text token is dropped by jrnl's
+        // parse_intermixed_args; options after it still parse.
+        assert_eq!(scan(&["--", "-n"]), "ok:jrnl -n");
+        assert_eq!(scan(&["--", "-n", "2"]), "ok:jrnl -n 2");
+        assert_eq!(scan(&["--", "-starred"]), "ok:jrnl -starred");
+        // After a text token, `--` protects the rest.
+        assert_eq!(scan(&["hello", "--", "-n"]), "ok:jrnl hello -- -n");
+        // A second `--` protects even without preceding text.
+        assert_eq!(scan(&["--", "--", "-n"]), "ok:jrnl -- -n");
+        // jrnl's `-123` rewrite applies in the protected region too.
+        assert_eq!(scan(&["hello", "--", "-3"]), "ok:jrnl hello -- -n 3");
+    }
+
+    #[test]
+    fn list_formats_render_like_python() {
+        assert_eq!(py_json_string("aé"), "\"a\\u00e9\"");
+        assert_eq!(py_json_string("plain"), "\"plain\"");
+        let v: serde_yaml::Value =
+            serde_yaml::from_str("default: /tmp/j.txt").unwrap();
+        assert_eq!(
+            yaml_to_py_json(&v),
+            "{\"default\": \"/tmp/j.txt\"}"
+        );
+        assert_eq!(yaml_plain_scalar("/tmp/j.txt"), "/tmp/j.txt");
+        assert_eq!(yaml_plain_scalar("true"), "\"true\"");
+    }
 
     #[test]
     fn preprocess_rewrites_jrnl_flags() {
