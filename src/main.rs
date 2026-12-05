@@ -36,7 +36,9 @@ use clap::{ArgAction, Parser};
 use jrnl_rs::encryption::{self, EncryptSetting, Format};
 use jrnl_rs::entry::{strftime_to_chrono, Entry};
 use jrnl_rs::formats::{self, DayOneMeta, JournalKind};
-use jrnl_rs::export::{export_entry, export_journal, is_export_format, make_filename, ExportOptions};
+use jrnl_rs::export::{
+    export_entry, export_journal, is_export_format, make_filename, ExportError, ExportOptions,
+};
 use jrnl_rs::journal::Journal;
 use jrnl_rs::timeparse::parse_date;
 
@@ -2364,29 +2366,23 @@ fn build_filters(cli: &Cli, config: &Config, text: &[String]) -> Result<Filters>
         excluded_text: Vec::new(),
     };
 
+    // jrnl's Journal.filter parses the -on/-from/-to values with
+    // time.parse and silently drops a bound that does not parse
+    // (`not start_date` skips the comparison), so an unparseable
+    // value leaves that side unconstrained rather than erroring.
     if let Some(on) = &cli.on_date {
         // jrnl parses -on as both a start (default time) and an end
         // (inclusive), so a bare date covers that whole day.
-        f.start = Some(
-            parse_date(on, now, dh, dm, false)
-                .ok_or_else(|| anyhow!("could not parse date: {on}"))?,
-        );
-        f.end = Some(
-            parse_date(on, now, dh, dm, true)
-                .ok_or_else(|| anyhow!("could not parse date: {on}"))?,
-        );
+        f.start = parse_date(on, now, dh, dm, false);
+        f.end = parse_date(on, now, dh, dm, true);
     }
     if let Some(from) = &cli.start_date {
-        let d = parse_filter_date(from, dh, dm, now)
-            .ok_or_else(|| anyhow!("could not parse date: {from}"))?;
-        f.start = Some(d);
+        f.start = parse_filter_date(from, dh, dm, now);
     }
     if let Some(to) = &cli.end_date {
         // jrnl parses -to with inclusive=True: a bare date means
         // 23:59:59 of that day, a date with a time is used as-is.
-        let d = parse_date(to, now, dh, dm, true)
-            .ok_or_else(|| anyhow!("could not parse date: {to}"))?;
-        f.end = Some(d);
+        f.end = parse_date(to, now, dh, dm, true);
     }
     if cli.today_in_history {
         f.month = Some(now.month());
@@ -2601,7 +2597,7 @@ fn render_entry_list(
     let file_path = cli.file.as_ref().map(PathBuf::from);
     match &file_path {
         None => {
-            let out = export_journal(format, &owned, &opts)?;
+            let out = export_or_crash(export_journal(format, &owned, &opts))?;
             println!("{out}");
         }
         Some(path) if path.is_dir() => {
@@ -2612,7 +2608,14 @@ fn render_entry_list(
                 // name is too long for the filesystem.
                 loop {
                     let target = path.join(make_filename(format, &entry));
-                    let content = export_entry(format, &entry, &opts)?;
+                    if format.eq_ignore_ascii_case("xml") {
+                        // jrnl's exporter opens the target file
+                        // before building the entry's XML, so the
+                        // file exists (empty) when the build crashes
+                        // — which it always does for XML.
+                        let _ = std::fs::write(&target, "");
+                    }
+                    let content = export_or_crash(export_entry(format, &entry, &opts))?;
                     match std::fs::write(&target, &content) {
                         Ok(()) => break,
                         Err(err) => {
@@ -2638,7 +2641,7 @@ fn render_entry_list(
             println!();
         }
         Some(path) => {
-            let out = export_journal(format, &owned, &opts)?;
+            let out = export_or_crash(export_journal(format, &owned, &opts))?;
             std::fs::write(path, &out)
                 .with_context(|| format!("failed to write {}", path.display()))?;
             eprintln!("Journal exported to {}", path.display());
@@ -2646,6 +2649,30 @@ fn render_entry_list(
         }
     }
     Ok(())
+}
+
+/// Maps an exporter failure to the process behaviour jrnl shows.
+/// An `XmlCrash` is jrnl dying on an unhandled Python exception:
+/// jrnl prints its generic exception panel (the exception name and
+/// message, then the bug-report text) on stderr and exits 1 with
+/// nothing on stdout. The empty error message tells `main` the
+/// failure was already reported.
+fn export_or_crash<T>(result: Result<T, ExportError>) -> Result<T> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(ExportError::XmlCrash { exc, message }) => {
+            print_boxed_msg(
+                &format!(
+                    "{exc}\n{message}\n\n\
+                     This is probably a bug. Please file an issue at:\n\
+                     https://github.com/jrnl-org/jrnl/issues/new/choose"
+                ),
+                Some("Error"),
+            );
+            Err(anyhow!(""))
+        }
+        Err(e) => Err(anyhow!(e)),
+    }
 }
 
 /// Whether the terminal is "dumb" in rich's sense (`TERM` is
