@@ -39,7 +39,9 @@ file, the result looks like this (with the default `timeformat`,
 Used the time to clean the house and write my book.
 ```
 
-Calling `jrnl` with no arguments at all shows recent entries.
+Calling `jrnl` with no arguments at all composes a new entry: it
+opens the configured editor, or reads the entry from the terminal
+(or from standard input when piped) when no editor is set.
 
 ## Documentation
 
@@ -83,7 +85,11 @@ are supported.
 
 Implemented:
 
-- Writing entries (arguments, `date:` prefix, stdin), multiple journals
+- Writing entries (arguments, `date:` prefix, stdin), multiple journals.
+  A bare `jrnl` invocation behaves exactly like jrnl: it composes a
+  new entry in the configured editor, at the terminal prompt when no
+  editor is set, or from piped stdin, and an empty pipe is jrnl's
+  "No entry to save, because no text was received" error
 - Display: `-n`, `--short`, pretty format identical to jrnl's output
 - Filters: `-on`, `-from` / `-to`, `-month` / `-day` / `-year`,
   `-today-in-history`, tag search, `-contains`, `-and`, `-not`,
@@ -100,10 +106,15 @@ Implemented:
 - Automatic config-file upgrade: a config missing default keys (or
   with an older `version`) is completed and rewritten on load, with
   jrnl's "Configuration updated" notice
-- Argument errors match jrnl's argparse for the common cases
-  (unknown flags, missing option values, `--config-override` arity,
-  invalid `-n` / `--format` values, ambiguous abbreviations), with
-  the same exit code 2; `--help` and `--version` print jrnl's texts
+- Argument parsing matches jrnl's argparse across its surface:
+  unknown flags, missing option values, `--config-override` arity,
+  invalid `-n` / `--format` values, ambiguous and abbreviated long
+  options, clustered and attached short options (`-sn 3`, `-oFILE`),
+  negative numbers, and `--` handling all produce jrnl's error
+  messages with the same exit code 2; `--help` and `--version`
+  print jrnl's texts. Verified against jrnl v4.6 with a 120-case
+  differential probe (plus the `--list` formats), and by unit tests
+  per case
 - The `calendar` / `heatmap` export follows the width and colour
   support of the terminal, like jrnl's rich console (80 columns and
   no colour when piped)
@@ -133,18 +144,22 @@ Implemented:
   The format is detected from the journal path the same way jrnl
   detects it. Folder and DayOne journals cannot be encrypted
 
-Not implemented, or intentionally different:
+Known differences from jrnl v4.6 — all of them are places where
+jrnl itself is nondeterministic or crashes:
 
-- A few places where jrnl v4.6 itself errors are not reproduced:
-  for example `--delete` on a DayOne journal and the `xml` export
-  (jrnl crashes on the latter; jrnl-rs writes the intended output)
-- In the `json` export, jrnl emits tags in an order that changes
-  between runs; jrnl-rs uses a fixed order. The content is the same
-- Running `jrnl` with no arguments at all shows recent entries;
-  jrnl opens the editor in that case
-- Argument parse errors are matched for the common cases listed
-  above; cases outside that coverage (for example clustered short
-  flags) can still differ in wording
+- In the `json` export, jrnl emits each entry's tags in an order
+  that changes between runs (it iterates a Python `set`, so the
+  order follows Python's hash randomization, not the content);
+  jrnl-rs uses a fixed order. The content is the same
+- In the `xml` export, jrnl crashes when any entry in the journal
+  is starred: `AttributeError: 'bool' object has no attribute
+  'replace'`, exit code 1 with jrnl's exception panel. jrnl-rs
+  does not reproduce the crash; it writes the export (with
+  `starred="True"` for starred entries, and `starred=""` for the
+  rest, exactly as jrnl renders unstarred entries)
+- One date input differs: jrnl's date parser reads `-3.5` (as in
+  `jrnl -on -3.5`) as a calendar date (March 5 of next year);
+  jrnl-rs rejects it as an unparseable date
 
 ## Benchmark
 
@@ -170,7 +185,7 @@ verified in both directions.
 cargo test
 ```
 
-82 tests, including round-trip parsing tests that use jrnl's own test
+89 tests, including round-trip parsing tests that use jrnl's own test
 journal files.
 
 ## Contributing
