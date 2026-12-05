@@ -9,25 +9,31 @@
 //! are display modes handled by the caller, not exporters; everything
 //! else is implemented here.
 //!
-//! Two places where the original is not byte-stable, by construction:
+//! Two places where the original's behaviour is driven by CPython
+//! internals, both reproduced (see `crate::pyset`):
 //!
-//! * JSON: jrnl builds tag collections from Python `set`s, so the key
-//!   order of the top-level `tags` object and the order of each
-//!   entry's `tags` array change from run to run (verified with
-//!   jrnl v4.6: three runs gave three orders). jrnl-rs emits a
-//!   deterministic order instead: entry tags sorted (as elsewhere in
-//!   jrnl-rs), and the `tags` object ordered by (count, tag)
-//!   descending, the canonical order of jrnl's own TagExporter.
+//! * Tag order in JSON, XML and YAML exports: jrnl builds tag
+//!   collections from Python `set`s, so the key order of the JSON
+//!   top-level `tags` object and the order of each entry's `tags`
+//!   array change from run to run under hash randomization. jrnl-rs
+//!   emulates the CPython set order exactly (SipHash-1-3 plus the
+//!   set table algorithm), honouring `PYTHONHASHSEED` the same way
+//!   CPython does: with a fixed seed the order matches jrnl's
+//!   byte-for-byte, and without one it varies per process, like
+//!   jrnl's.
 //! * XML: jrnl v4.6 crashes on an XML journal export as soon as
 //!   one entry is starred (`AttributeError: 'bool' object has no
 //!   attribute 'replace'`, exit 1 with jrnl's exception panel —
 //!   `entry_to_xml` passes a Python bool to `setAttribute`, and
 //!   minidom calls `.replace` on truthy attribute values when
-//!   serializing). With no starred entries the export succeeds
-//!   and minidom renders the falsy bool as `starred=""`. jrnl-rs
-//!   does not reproduce the crash: it emits `starred=""` for
-//!   unstarred entries (matching jrnl) and `starred="True"` for
-//!   starred ones.
+//!   serializing). A split-file (per-entry) XML export always
+//!   crashes (`TypeError: node contents must be a string`, from
+//!   the tag list passed to `createTextNode`), after creating the
+//!   first entry's file empty. jrnl-rs reproduces both crashes
+//!   (see `ExportError::XmlCrash`); the caller renders jrnl's
+//!   exception panel and exits 1. With no starred entries a journal
+//!   export succeeds and minidom renders the falsy bool as
+//!   `starred=""`, which jrnl-rs emits as before.
 
 use std::fmt;
 
@@ -73,6 +79,13 @@ pub enum ExportError {
     /// The format has no single-entry export in jrnl either
     /// (`dates` and `calendar`/`heatmap` raise NotImplementedError).
     SingleEntryNotImplemented(&'static str),
+    /// jrnl itself crashes with an unhandled Python exception
+    /// (jrnl's generic exception panel, exit 1). Carries the
+    /// exception class name and message jrnl prints.
+    XmlCrash {
+        exc: &'static str,
+        message: &'static str,
+    },
     /// Any other exporter failure, with jrnl's message text.
     Message(String),
 }
@@ -85,6 +98,9 @@ impl fmt::Display for ExportError {
             }
             ExportError::SingleEntryNotImplemented(name) => {
                 write!(f, "exporting a single entry as {name} is not implemented")
+            }
+            ExportError::XmlCrash { exc, message } => {
+                write!(f, "{exc}: {message}")
             }
             ExportError::Message(m) => write!(f, "{m}"),
         }
@@ -156,7 +172,7 @@ pub fn export_journal(
             .join("\n")),
         "json" => Ok(json_journal(entries, opts)),
         "md" | "markdown" => Ok(markdown_journal(entries, opts)),
-        "xml" => Ok(xml_journal(entries, opts)),
+        "xml" => xml_journal(entries, opts),
         "yaml" => Err(ExportError::YamlMustBeDirectory),
         "tags" => Ok(tags_journal(entries, opts)),
         "dates" => Ok(dates_journal(entries)),
@@ -187,11 +203,9 @@ pub fn export_entry(
         "text" | "txt" => Ok(entry.to_string_with_format(&opts.timeformat)),
         "json" => Ok(json_entry(entry, opts)),
         "md" | "markdown" => Ok(markdown_entry(entry, opts, true)),
-        "xml" => Ok(xml_single_entry(entry, opts)),
+        "xml" => xml_single_entry(entry, opts),
         "yaml" => yaml_entry(entry, opts),
-        "tags" => Ok(entry
-            .tags_with_symbols(&opts.tagsymbols)
-            .join(", ")),
+        "tags" => Ok(python_tag_order(entry, opts).join(", ")),
         "dates" => Err(ExportError::SingleEntryNotImplemented("dates")),
         "calendar" | "heatmap" => Err(ExportError::SingleEntryNotImplemented("calendar")),
         "fancy" | "boxed" => fancy_entry(entry, opts),
@@ -367,8 +381,7 @@ fn entry_to_json(entry: &Entry, opts: &ExportOptions) -> Json {
         (
             "tags".into(),
             Json::List(
-                entry
-                    .tags_with_symbols(&opts.tagsymbols)
+                python_tag_order(entry, opts)
                     .into_iter()
                     .map(Json::Str)
                     .collect(),
@@ -408,9 +421,32 @@ fn entry_to_json(entry: &Entry, opts: &ExportOptions) -> Json {
     Json::Object(fields)
 }
 
+/// An entry's tags in the order jrnl emits them: the slot order
+/// of the Python set behind `Entry.tags` (see `crate::pyset`).
+/// DayOne entries keep their stored order, as in jrnl.
+fn python_tag_order(entry: &Entry, opts: &ExportOptions) -> Vec<String> {
+    if entry.tags_override.is_some() {
+        return entry.tags_text_order(&opts.tagsymbols);
+    }
+    crate::pyset::entry_tags_order(
+        &entry.tags_text_order(&opts.tagsymbols),
+        crate::pyset::secret(),
+    )
+}
+
+/// The journal-wide `(count, tag)` pairs in the order of jrnl's
+/// `get_tags_count` set (see `crate::pyset`).
+fn python_tag_counts(entries: &[Entry], opts: &ExportOptions) -> Vec<(usize, String)> {
+    let findall: Vec<Vec<String>> = entries
+        .iter()
+        .map(|e| e.tags_text_order(&opts.tagsymbols))
+        .collect();
+    crate::pyset::journal_tag_counts_order(&findall, crate::pyset::secret())
+}
+
 fn json_journal(entries: &[Entry], opts: &ExportOptions) -> String {
     let tags = Json::Object(
-        tag_counts(entries, &opts.tagsymbols)
+        python_tag_counts(entries, opts)
             .into_iter()
             .map(|(n, t)| (t, Json::Int(n as i64)))
             .collect(),
@@ -616,8 +652,7 @@ fn yaml_entry(entry: &Entry, opts: &ExportOptions) -> ExportResult<String> {
         spacebody.push('\t');
         spacebody.push_str(&line);
     }
-    let tags: Vec<String> = entry
-        .tags_with_symbols(&opts.tagsymbols)
+    let tags: Vec<String> = python_tag_order(entry, opts)
         .iter()
         .map(|t| t.chars().skip(1).collect())
         .collect();
@@ -684,15 +719,14 @@ fn xml_entry_element(entry: &Entry, opts: &ExportOptions, level: usize) -> Strin
     let pad = "\t".repeat(level);
     let pad1 = "\t".repeat(level + 1);
     let date = entry.date.format("%Y-%m-%dT%H:%M:%S").to_string();
-    // minidom renders jrnl's bool attribute as "" when falsy;
-    // a starred entry crashes jrnl before it can emit "True"
-    // (see the module note), which jrnl-rs does not reproduce.
-    let starred = if entry.starred { "True" } else { "" };
+    // minidom renders jrnl's bool attribute as "" when falsy.
+    // A starred entry never reaches this renderer: xml_journal
+    // reproduces jrnl's crash on it (see the module note).
     let open = format!(
-        "{pad}<entry date=\"{}\" starred=\"{starred}\">",
+        "{pad}<entry date=\"{}\" starred=\"\">",
         xml_escape_attr(&date)
     );
-    let tags = entry.tags_with_symbols(&opts.tagsymbols);
+    let tags = python_tag_order(entry, opts);
     let fulltext = xml_escape_text(&entry.fulltext());
     if tags.is_empty() {
         // Text-only element: minidom keeps it on one line.
@@ -710,28 +744,43 @@ fn xml_entry_element(entry: &Entry, opts: &ExportOptions, level: usize) -> Strin
     out
 }
 
-fn xml_journal(entries: &[Entry], opts: &ExportOptions) -> String {
+fn xml_journal(entries: &[Entry], opts: &ExportOptions) -> ExportResult<String> {
+    // jrnl builds the whole minidom document and crashes while
+    // serializing it if any entry is starred (the bool attribute
+    // value has no .replace), before anything is printed or
+    // written.
+    if entries.iter().any(|e| e.starred) {
+        return Err(ExportError::XmlCrash {
+            exc: "AttributeError",
+            message: "'bool' object has no attribute 'replace'",
+        });
+    }
     let mut out = String::from("<?xml version=\"1.0\" ?>\n<journal>\n\t<entries>");
     for e in entries {
         out.push('\n');
         out.push_str(&xml_entry_element(e, opts, 2));
     }
     out.push_str("\n\t</entries>\n\t<tags>");
-    for (n, tag) in tag_counts(entries, &opts.tagsymbols) {
+    for (n, tag) in python_tag_counts(entries, opts) {
         out.push_str(&format!(
             "\n\t\t<tag name=\"{}\">{n}</tag>",
             xml_escape_attr(&tag)
         ));
     }
     out.push_str("\n\t</tags>\n</journal>\n");
-    out
+    Ok(out)
 }
 
-fn xml_single_entry(entry: &Entry, opts: &ExportOptions) -> String {
-    format!(
-        "<?xml version=\"1.0\" ?>\n{}\n",
-        xml_entry_element(entry, opts, 0)
-    )
+fn xml_single_entry(_entry: &Entry, _opts: &ExportOptions) -> ExportResult<String> {
+    // jrnl's per-entry XML export builds child elements from
+    // entry_to_dict and passes the tag *list* to createTextNode,
+    // which always raises TypeError — for every entry, starred or
+    // not. The caller has already created the (empty) target file,
+    // as jrnl's exporter opens it before building the entry.
+    Err(ExportError::XmlCrash {
+        exc: "TypeError",
+        message: "node contents must be a string",
+    })
 }
 
 // ---------------- Fancy ----------------
@@ -1050,9 +1099,13 @@ mod tests {
 
     #[test]
     fn yaml_entry_format() {
+        // Pin the CPython hash secret: the tag list order is
+        // jrnl's set order (at seed 0, @rust precedes @onlytag).
+        crate::pyset::set_secret_override(Some(crate::pyset::secret_from_seed(0)));
         let e = entry(2021, 2, 14, 8, 30, "Tag line entry", "@onlytag @rust\nSome body after tags.");
         let out = yaml_entry(&e, &opts()).unwrap();
-        assert!(out.starts_with("---\ntitle: Tag line entry\ndate: 2021-02-14 08:30\nstarred: False\ntags: onlytag, rust\nbody: |\t"));
+        crate::pyset::set_secret_override(None);
+        assert!(out.starts_with("---\ntitle: Tag line entry\ndate: 2021-02-14 08:30\nstarred: False\ntags: rust, onlytag\nbody: |\t"));
         assert!(out.ends_with("..."));
         // The tag-only line is dropped from the body.
         assert!(!out.contains("@onlytag @rust"));
@@ -1069,12 +1122,70 @@ mod tests {
     #[test]
     fn xml_structure() {
         let e = entry(2020, 6, 28, 18, 22, "First entry", "Body @tag");
-        let out = xml_journal(&[e], &opts());
+        let out = xml_journal(&[e], &opts()).unwrap();
         assert!(out.starts_with("<?xml version=\"1.0\" ?>\n<journal>\n\t<entries>\n"));
         assert!(out.contains("<entry date=\"2020-06-28T18:22:00\" starred=\"\">"));
         assert!(out.contains("<tag name=\"@tag\"/>"));
         assert!(out.contains("<tag name=\"@tag\">1</tag>"));
         assert!(out.ends_with("</journal>\n"));
+    }
+
+    /// jrnl v4.6 crashes on an XML journal export containing a
+    /// starred entry; jrnl-rs reproduces the crash as an error.
+    #[test]
+    fn xml_starred_journal_crashes_like_jrnl() {
+        let mut e = entry(2020, 6, 28, 18, 22, "Starred", "Body.");
+        e.starred = true;
+        assert_eq!(
+            xml_journal(&[e], &opts()),
+            Err(ExportError::XmlCrash {
+                exc: "AttributeError",
+                message: "'bool' object has no attribute 'replace'",
+            })
+        );
+    }
+
+    /// jrnl v4.6's per-entry XML export always crashes (the tag
+    /// list is passed to createTextNode).
+    #[test]
+    fn xml_single_entry_always_crashes_like_jrnl() {
+        let e = entry(2020, 6, 28, 18, 22, "Plain", "Body.");
+        assert_eq!(
+            export_entry("xml", &e, &opts()),
+            Err(ExportError::XmlCrash {
+                exc: "TypeError",
+                message: "node contents must be a string",
+            })
+        );
+    }
+
+    /// With PYTHONHASHSEED pinned, the JSON tag order matches
+    /// jrnl v4.6 exactly (recorded from the oracle: seed 999).
+    #[test]
+    fn json_tag_order_matches_jrnl_with_fixed_seed() {
+        crate::pyset::set_secret_override(Some(crate::pyset::secret_from_seed(999)));
+        let e = entry(
+            2020,
+            1,
+            1,
+            9,
+            0,
+            "First entry @alpha @beta @gamma @delta @epsilon @zeta @eta @theta.",
+            "Body one.",
+        );
+        let out = json_entry(&e, &opts());
+        crate::pyset::set_secret_override(None);
+        // Slot order of CPython's set for these tags at seed 999.
+        for tag in ["@epsilon", "@theta", "@delta", "@eta", "@beta", "@zeta", "@alpha", "@gamma"] {
+            assert!(out.contains(&format!("\"{tag}\"")), "missing {tag}");
+        }
+        let positions: Vec<usize> = ["@epsilon", "@theta", "@delta", "@eta", "@beta", "@zeta", "@alpha", "@gamma"]
+            .iter()
+            .map(|t| out.find(&format!("\"{t}\"")).unwrap())
+            .collect();
+        let mut sorted = positions.clone();
+        sorted.sort_unstable();
+        assert_eq!(positions, sorted, "entry tags not in CPython set order: {out}");
     }
 
     #[test]

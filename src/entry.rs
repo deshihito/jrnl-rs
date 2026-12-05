@@ -135,8 +135,17 @@ impl Entry {
     /// (so `bob@example.com` yields no tag), and the tag name may contain
     /// word characters plus `- + * # /`.
     pub fn tags_with_symbols(&self, symbols: &str) -> Vec<String> {
-        // DayOne entries carry their tags outside the text; jrnl
-        // replaces the parsed tags with the stored ones outright.
+        let mut out = self.tags_text_order(symbols);
+        out.sort();
+        out
+    }
+
+    /// The entry's tags in text (findall) order, de-duplicated —
+    /// the insertion sequence jrnl feeds to the `set` behind
+    /// `Entry.tags` (whose slot order the exporters then emit;
+    /// see `crate::pyset`). DayOne entries return their stored
+    /// tags, as jrnl replaces the parsed tags with them outright.
+    pub fn tags_text_order(&self, symbols: &str) -> Vec<String> {
         if let Some(tags) = &self.tags_override {
             return tags.clone();
         }
@@ -166,7 +175,6 @@ impl Entry {
             }
             i += 1;
         }
-        out.sort();
         out
     }
 }

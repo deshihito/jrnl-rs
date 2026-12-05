@@ -11,6 +11,7 @@ pub mod entry;
 pub mod export;
 pub mod formats;
 pub mod journal;
+pub mod pyset;
 pub mod timeparse;
 
 pub use entry::{split_title, CreatorInfo, Entry, DEFAULT_TAG_SYMBOLS, TIME_FORMAT};
