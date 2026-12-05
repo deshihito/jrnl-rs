@@ -7,9 +7,11 @@
 //! dates: ISO, numeric, month names), then `parsedatetime` with
 //! `DOWParseStyle = -1` (relative and weekday expressions). Afterwards
 //! jrnl applies its own rules: a bare date gets the configured default
-//! time (or 23:59:59 for an inclusive end date), a missing year is the
-//! current year, and an absolute date more than 4 weeks in the future
-//! without an explicit year is moved back one year.
+//! time (or 23:59:59 for an inclusive end date), and a result more
+//! than 4 weeks in the future without an explicit year is moved back
+//! one year. jrnl's FAKE_YEAR handling discards dateutil's year-less
+//! results, so a year-less month/day is parsedatetime's *next*
+//! occurrence of that month/day, subject to the same heuristic.
 //!
 //! This module reimplements that behaviour for the expressions jrnl
 //! documents (SPEC §4.2) plus the common parsedatetime forms. The
@@ -281,6 +283,11 @@ fn parse_date_part(s: &str, ctx: &Ctx) -> Option<Partial> {
     // Relative shifts: "2 days ago", "a week ago", "in 3 days",
     // "3 days from now".
     if let Some(dt) = parse_relative_shift(&tokens, ctx) {
+        // jrnl runs every parsedatetime result through its 4-week
+        // heuristic, so a future shift landing more than 28 days
+        // ahead is moved back one year ("in 40 days" from
+        // 2026-12-05 is 2026-01-14 in jrnl v4.6, not 2027-01-14).
+        let dt = ctx.heuristic(dt, false);
         return Some(Partial {
             date: dt.date(),
             time: Some(dt.time()),
@@ -488,7 +495,7 @@ fn parse_absolute(s: &str, ctx: &Ctx) -> Option<Partial> {
                 absolute: true,
             });
         }
-        if let Some((date, yp)) = parse_numeric_date(t, today.year()) {
+        if let Some((date, yp)) = parse_numeric_date(t, today) {
             return Some(Partial {
                 date,
                 time: None,
@@ -524,7 +531,7 @@ fn parse_absolute_date_only(s: &str, ctx: &Ctx) -> Option<Partial> {
             absolute: true,
         });
     }
-    if let Some((date, yp)) = parse_numeric_date(s, today.year()) {
+    if let Some((date, yp)) = parse_numeric_date(s, today) {
         return Some(Partial {
             date,
             time: None,
@@ -532,7 +539,7 @@ fn parse_absolute_date_only(s: &str, ctx: &Ctx) -> Option<Partial> {
             absolute: true,
         });
     }
-    parse_month_name_date(s, today.year())
+    parse_month_name_date(s, today)
 }
 
 /// "2021-08-01" and "2021/08/01".
@@ -553,15 +560,46 @@ fn parse_iso_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(y, m, d)
 }
 
-/// Numeric dates: "5/20/1998", "3/4/2020", "12/31", "03-04-2020".
-/// Month-first (US style, as dateutil defaults), swapping to
-/// day-first when the month is impossible. Returns the date and
-/// whether a year was written.
-fn parse_numeric_date(s: &str, current_year: i32) -> Option<(NaiveDate, bool)> {
+/// The next occurrence (today included) of a month/day pair, as
+/// parsedatetime constructs it: this year's date, moved to next
+/// year when it has already passed. An invalid date this year
+/// (e.g. Feb 29 in a non-leap year) does not parse at all.
+fn next_occurrence(today: NaiveDate, month: u32, day: u32) -> Option<NaiveDate> {
+    let d = NaiveDate::from_ymd_opt(today.year(), month, day)?;
+    if d >= today {
+        Some(d)
+    } else {
+        NaiveDate::from_ymd_opt(today.year() + 1, month, day)
+    }
+}
+
+/// Numeric dates: "5/20/1998", "3/4/2020", "12/31", "03-04-2020",
+/// and the dotted forms "3.5", "3.5.2020" (parsedatetime reads a
+/// leading "-" away, so "-3.5" is the same date).
+///
+/// jrnl's pipeline explains the shape of this function: dateutil
+/// only succeeds when a year is written (its year-less results are
+/// discarded by jrnl's FAKE_YEAR handling), so year-less dates are
+/// parsedatetime's: the *next* occurrence of the month/day, which
+/// jrnl's 4-week heuristic may then pull back a year. Three-part
+/// dates and two-part dates with a written year are dateutil's:
+/// month-first, swapping to day-first when the month is
+/// impossible. A two-part date whose second number exceeds 31 is
+/// a month/year pair with day 1 ("3/55" is 2055-03-01), and one
+/// whose first number exceeds 31 is a year/month pair ("55/3") —
+/// except with dots, where "33.5" is a single float-like token to
+/// dateutil and means 2033-01-01. Year-less two-part dates never
+/// swap ("13/5" does not parse). Returns the date and whether a
+/// year was written.
+fn parse_numeric_date(s: &str, today: NaiveDate) -> Option<(NaiveDate, bool)> {
+    // parsedatetime ignores leading dashes ("-3.5" is March 5).
+    let s = s.trim_start_matches('-');
     let sep = if s.contains('/') {
         '/'
     } else if s.contains('-') {
         '-'
+    } else if s.contains('.') {
+        '.'
     } else {
         return None;
     };
@@ -583,11 +621,32 @@ fn parse_numeric_date(s: &str, current_year: i32) -> Option<(NaiveDate, bool)> {
             }
         }
         [a, b] => {
-            let (mut m, mut d) = (*a as u32, *b as u32);
-            if m > 12 && d <= 12 {
-                std::mem::swap(&mut m, &mut d);
+            if *a > 31 || parts[0].len() == 4 {
+                // Written year in front. With dots the second
+                // number is the fraction of a float-like token and
+                // is dropped ("33.5" is 2033-01-01); with slashes
+                // it is the month ("55/3" is 2055-03-01).
+                if sep == '.' {
+                    (adjust_year(*a), 1, 1, true)
+                } else {
+                    (adjust_year(*a), *b as u32, 1, true)
+                }
+            } else if *b > 31 || parts[1].len() == 4 {
+                // Written year behind: month/year with day 1
+                // ("3/55" is 2055-03-01). Dotted two-part dates
+                // never take this form ("3.55" does not parse).
+                if sep == '.' {
+                    return None;
+                }
+                (adjust_year(*b), *a as u32, 1, true)
+            } else {
+                // Year-less: strict month-first, next occurrence.
+                let (m, d) = (*a as u32, *b as u32);
+                if !(1..=12).contains(&m) {
+                    return None;
+                }
+                return next_occurrence(today, m, d).map(|date| (date, false));
             }
-            (current_year, m, d, false)
         }
         _ => return None,
     };
@@ -613,7 +672,10 @@ fn adjust_year(y: i64) -> i32 {
 /// Month-name dates: "2 march 2012", "march 2 2012", "7 apr",
 /// "jan 15", "march 2020", "march". A number above 31 is a year
 /// ("jan 32" is 2032-01-01, a dateutil quirk verified in jrnl).
-fn parse_month_name_date(s: &str, current_year: i32) -> Option<Partial> {
+/// Without a written year the date is parsedatetime's next
+/// occurrence of the month/day (jrnl's 4-week heuristic, applied
+/// in `Ctx::finish`, may then pull it back a year).
+fn parse_month_name_date(s: &str, today: NaiveDate) -> Option<Partial> {
     let tokens: Vec<&str> = s.split(' ').collect();
     let mut month: Option<u32> = None;
     let mut day: Option<u32> = None;
@@ -643,7 +705,10 @@ fn parse_month_name_date(s: &str, current_year: i32) -> Option<Partial> {
         }
     }
     let month = month?;
-    let date = NaiveDate::from_ymd_opt(year.unwrap_or(current_year), month, day.unwrap_or(1))?;
+    let date = match year {
+        Some(y) => NaiveDate::from_ymd_opt(y, month, day.unwrap_or(1))?,
+        None => next_occurrence(today, month, day.unwrap_or(1))?,
+    };
     Some(Partial {
         date,
         time: None,
@@ -809,6 +874,45 @@ mod tests {
         assert_eq!(parse("13/01/2020"), Some(dt(2020, 1, 13, 9, 0, 0)));
         assert_eq!(parse("12/31"), Some(dt(2026, 12, 31, 9, 0, 0)));
         assert_eq!(parse("jan 32"), Some(dt(2032, 1, 1, 9, 0, 0)));
+        // Year-less month/day: next occurrence, then the 4-week
+        // heuristic (all recorded from jrnl v4.6, 2026-12-05).
+        assert_eq!(parse("1/1"), Some(dt(2026, 1, 1, 9, 0, 0)));
+        assert_eq!(parse("1-1"), Some(dt(2026, 1, 1, 9, 0, 0)));
+        assert_eq!(parse("jan 1"), Some(dt(2026, 1, 1, 9, 0, 0)));
+        assert_eq!(parse("13/5"), None);
+        assert_eq!(parse("31/12"), None);
+        // Two-part dates with a written year are month/year pairs.
+        assert_eq!(parse("3/55"), Some(dt(2055, 3, 1, 9, 0, 0)));
+        assert_eq!(parse("5/33"), Some(dt(2033, 5, 1, 9, 0, 0)));
+        assert_eq!(parse("55/3"), Some(dt(2055, 3, 1, 9, 0, 0)));
+        assert_eq!(parse("98/3"), Some(dt(1998, 3, 1, 9, 0, 0)));
+        assert_eq!(parse("3/98"), Some(dt(1998, 3, 1, 9, 0, 0)));
+        assert_eq!(parse("5/2020"), Some(dt(2020, 5, 1, 9, 0, 0)));
+        assert_eq!(parse("2020/3"), Some(dt(2020, 3, 1, 9, 0, 0)));
+        assert_eq!(parse("13/5/2020"), Some(dt(2020, 5, 13, 9, 0, 0)));
+        // Dotted dates: parsedatetime forms plus dateutil's
+        // float-like year tokens.
+        assert_eq!(parse("3.5"), Some(dt(2026, 3, 5, 9, 0, 0)));
+        assert_eq!(parse("-3.5"), Some(dt(2026, 3, 5, 9, 0, 0)));
+        assert_eq!(parse("03.05"), Some(dt(2026, 3, 5, 9, 0, 0)));
+        assert_eq!(parse("5.3"), Some(dt(2026, 5, 3, 9, 0, 0)));
+        assert_eq!(parse("5.13"), Some(dt(2026, 5, 13, 9, 0, 0)));
+        assert_eq!(parse("12.31"), Some(dt(2026, 12, 31, 9, 0, 0)));
+        assert_eq!(parse("1.1"), Some(dt(2026, 1, 1, 9, 0, 0)));
+        assert_eq!(parse("12.12"), Some(dt(2026, 12, 12, 9, 0, 0)));
+        assert_eq!(parse("-12.25"), Some(dt(2026, 12, 25, 9, 0, 0)));
+        assert_eq!(parse("3.5.2020"), Some(dt(2020, 3, 5, 9, 0, 0)));
+        assert_eq!(parse("2020.3.5"), Some(dt(2020, 3, 5, 9, 0, 0)));
+        assert_eq!(parse("5.3.2021"), Some(dt(2021, 5, 3, 9, 0, 0)));
+        assert_eq!(parse("33.5"), Some(dt(2033, 1, 1, 9, 0, 0)));
+        assert_eq!(parse("98.5"), Some(dt(1998, 1, 1, 9, 0, 0)));
+        assert_eq!(parse("13.5"), None);
+        assert_eq!(parse("31.12"), None);
+        assert_eq!(parse("3.0"), None);
+        assert_eq!(parse("0.5"), None);
+        assert_eq!(parse("3.55"), None);
+        assert_eq!(parse("5.33"), None);
+        assert_eq!(parse("5.98"), None);
         assert_eq!(parse("apr"), Some(dt(2026, 4, 1, 9, 0, 0)));
         assert_eq!(parse("september"), Some(dt(2026, 9, 1, 9, 0, 0)));
     }
@@ -829,7 +933,15 @@ mod tests {
         assert_eq!(parse("2 weeks ago"), Some(dt(2026, 11, 19, 9, 0, 0)));
         assert_eq!(parse("in 3 days"), Some(dt(2026, 12, 6, 9, 0, 0)));
         assert_eq!(parse("in 2 weeks"), Some(dt(2026, 12, 17, 9, 0, 0)));
-        assert_eq!(parse("in 40 days"), Some(dt(2027, 1, 12, 9, 0, 0)));
+        // jrnl's 4-week heuristic applies to relative expressions
+        // too: 40 days ahead is moved back one year. (An earlier
+        // recording of 2027-01-12 here did not survive direct
+        // re-measurement against jrnl v4.6 on 2026-12-05.)
+        assert_eq!(parse("in 40 days"), Some(dt(2026, 1, 12, 9, 0, 0)));
+        // 29 days ahead crosses the 28-day boundary once the
+        // default time is applied; 28 days ahead does not.
+        assert_eq!(parse("in 29 days"), Some(dt(2026, 1, 1, 9, 0, 0)));
+        assert_eq!(parse("in 28 days"), Some(dt(2026, 12, 31, 9, 0, 0)));
         assert_eq!(parse("1 month ago"), Some(dt(2026, 11, 3, 9, 0, 0)));
         assert_eq!(parse("6 months ago"), Some(dt(2026, 6, 3, 9, 0, 0)));
         assert_eq!(parse("an hour ago"), Some(dt(2026, 12, 3, 17, 14, 17)));
