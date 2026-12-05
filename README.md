@@ -144,22 +144,34 @@ Implemented:
   The format is detected from the journal path the same way jrnl
   detects it. Folder and DayOne journals cannot be encrypted
 
-Known differences from jrnl v4.6 — all of them are places where
-jrnl itself is nondeterministic or crashes:
+Behaviour in the places where jrnl itself is nondeterministic or
+crashes is reproduced as well:
 
-- In the `json` export, jrnl emits each entry's tags in an order
-  that changes between runs (it iterates a Python `set`, so the
-  order follows Python's hash randomization, not the content);
-  jrnl-rs uses a fixed order. The content is the same
+- Tag order in the `json`, `xml` and `yaml` exports follows the
+  iteration order of jrnl's Python `set`s, which changes between
+  runs under hash randomization. jrnl-rs emulates the CPython set
+  order (SipHash-1-3 and the set table algorithm), honouring
+  `PYTHONHASHSEED` the way CPython does: with a fixed seed the
+  export matches jrnl v4.6 byte-for-byte (verified for seeds 0, 1,
+  7, 42, 999, 2024, 31337 and 123456); without one, the order
+  varies per process, as jrnl's does. One sub-difference remains:
+  a non-numeric or out-of-range `PYTHONHASHSEED` is a fatal error
+  in CPython, while jrnl-rs falls back to a random secret
 - In the `xml` export, jrnl crashes when any entry in the journal
   is starred: `AttributeError: 'bool' object has no attribute
-  'replace'`, exit code 1 with jrnl's exception panel. jrnl-rs
-  does not reproduce the crash; it writes the export (with
-  `starred="True"` for starred entries, and `starred=""` for the
-  rest, exactly as jrnl renders unstarred entries)
-- One date input differs: jrnl's date parser reads `-3.5` (as in
-  `jrnl -on -3.5`) as a calendar date (March 5 of next year);
-  jrnl-rs rejects it as an unparseable date
+  'replace'`, exit code 1 with jrnl's exception panel, and no
+  output file. jrnl-rs reproduces the crash exactly, including
+  the panel text. A split-file (`--file <directory>`) `xml`
+  export crashes in jrnl for every entry (`TypeError: node
+  contents must be a string`) after creating the first entry's
+  file empty; jrnl-rs reproduces that too
+- Date parsing matches jrnl's pipeline (dateutil, then
+  parsedatetime, then jrnl's 4-week heuristic) on a 100-case
+  differential probe, including dotted dates: `-3.5` (as in
+  `jrnl -on -3.5`) is read as March 5, with the year chosen by
+  the same next-occurrence-plus-heuristic rule jrnl applies.
+  An `-on` / `-from` / `-to` value that does not parse is
+  silently ignored as a filter bound, as in jrnl
 
 ## Benchmark
 
