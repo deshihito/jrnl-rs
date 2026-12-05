@@ -18,11 +18,16 @@
 //!   deterministic order instead: entry tags sorted (as elsewhere in
 //!   jrnl-rs), and the `tags` object ordered by (count, tag)
 //!   descending, the canonical order of jrnl's own TagExporter.
-//! * XML: jrnl v4.6 crashes on every XML journal export
-//!   (`AttributeError: 'bool' object has no attribute 'replace'`,
-//!   because `entry_to_xml` passes a Python bool to
-//!   `setAttribute`). jrnl-rs emits the structure the code builds,
-//!   with `starred` rendered as Python's `True`/`False`.
+//! * XML: jrnl v4.6 crashes on an XML journal export as soon as
+//!   one entry is starred (`AttributeError: 'bool' object has no
+//!   attribute 'replace'`, exit 1 with jrnl's exception panel —
+//!   `entry_to_xml` passes a Python bool to `setAttribute`, and
+//!   minidom calls `.replace` on truthy attribute values when
+//!   serializing). With no starred entries the export succeeds
+//!   and minidom renders the falsy bool as `starred=""`. jrnl-rs
+//!   does not reproduce the crash: it emits `starred=""` for
+//!   unstarred entries (matching jrnl) and `starred="True"` for
+//!   starred ones.
 
 use std::fmt;
 
@@ -679,7 +684,10 @@ fn xml_entry_element(entry: &Entry, opts: &ExportOptions, level: usize) -> Strin
     let pad = "\t".repeat(level);
     let pad1 = "\t".repeat(level + 1);
     let date = entry.date.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let starred = if entry.starred { "True" } else { "False" };
+    // minidom renders jrnl's bool attribute as "" when falsy;
+    // a starred entry crashes jrnl before it can emit "True"
+    // (see the module note), which jrnl-rs does not reproduce.
+    let starred = if entry.starred { "True" } else { "" };
     let open = format!(
         "{pad}<entry date=\"{}\" starred=\"{starred}\">",
         xml_escape_attr(&date)
@@ -1063,7 +1071,7 @@ mod tests {
         let e = entry(2020, 6, 28, 18, 22, "First entry", "Body @tag");
         let out = xml_journal(&[e], &opts());
         assert!(out.starts_with("<?xml version=\"1.0\" ?>\n<journal>\n\t<entries>\n"));
-        assert!(out.contains("<entry date=\"2020-06-28T18:22:00\" starred=\"False\">"));
+        assert!(out.contains("<entry date=\"2020-06-28T18:22:00\" starred=\"\">"));
         assert!(out.contains("<tag name=\"@tag\"/>"));
         assert!(out.contains("<tag name=\"@tag\">1</tag>"));
         assert!(out.ends_with("</journal>\n"));
